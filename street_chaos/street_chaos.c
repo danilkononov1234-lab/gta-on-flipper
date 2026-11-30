@@ -18,6 +18,11 @@ typedef struct {
 } Bmp;
 
 #include "street_chaos_art.h"
+#include "street_chaos_font.h"
+
+// 0 = English, 1 = Russian
+static uint8_t g_lang = 0;
+#define TR(en, ru) (g_lang ? (ru) : (en))
 
 #define TILE      8
 #define MAP_W     96
@@ -42,7 +47,7 @@ enum { T_ROAD, T_BUILD, T_PARK, T_WATER, T_SPRAY, T_ROCK, T_DIRT, T_RAMP, T_SAND
 enum { R_CITY, R_HILLS, R_STUNT, R_DOWNTOWN, R_BEACH, R_SUBURB, R_SWAMP, R_KEYS };
 enum { K_NONE, K_CIV, K_PARKED, K_COP, K_WRECK };
 enum { V_CAR, V_BIKE };
-enum { ST_TITLE, ST_PLAY, ST_PAUSE, ST_DEAD, ST_CUT, ST_MAP, ST_HELP };
+enum { ST_TITLE, ST_PLAY, ST_PAUSE, ST_DEAD, ST_CUT, ST_MAP, ST_HELP, ST_LANG };
 enum { MS_NONE, MS_DELIVER, MS_ESCAPE, MS_RAMPAGE, MS_BIKE, MS_STUNT };
 enum { WHO_NONE, WHO_KAI, WHO_LENA, WHO_SABLE };
 enum { CA_NONE, CA_START, CA_NEXT };
@@ -69,7 +74,9 @@ enum { W_FIST, W_PISTOL, W_SHOTGUN, W_SMG, W_COUNT };
 #define HOR_DEFAULT 27
 #define AIM_Y       32 // crosshair row in first-person aim
 static int g_hor = HOR_DEFAULT;
-static const char* const WEAPON_NAME[W_COUNT] = {"FISTS", "PISTOL", "SHOTGUN", "SMG"};
+static const char* const WEAPON_EN[W_COUNT] = {"FISTS", "PISTOL", "SHOTGUN", "SMG"};
+static const char* const WEAPON_RU[W_COUNT] = {"КУЛАКИ", "ПИСТОЛЕТ", "ДРОБОВИК", "ПП"};
+#define WEAPON_NAME (g_lang ? WEAPON_RU : WEAPON_EN)
 
 // ---------------------------------------------------------------- story
 
@@ -77,6 +84,8 @@ typedef struct {
     uint8_t who;
     const char* a;
     const char* b;
+    const char* ra; // Russian
+    const char* rb;
 } Line;
 
 typedef struct {
@@ -85,68 +94,71 @@ typedef struct {
 } Scene;
 
 #define SCENE(x) {x, (uint8_t)(sizeof(x) / sizeof(x[0]))}
+#define LA(l) TR((l)->a, (l)->ra)
+#define LB(l) TR((l)->b, (l)->rb)
 
+// every line fits 17 characters of the 5x7 font
 static const Line L_INTRO[] = {
-    {WHO_NONE, "NEON BAY", "Prologue: Home"},
-    {WHO_KAI, "Three years away.", "Same old Neon Bay."},
-    {WHO_LENA, "Kai Mercer! You're", "finally out."},
-    {WHO_KAI, "Lena. Missed you.", "What's the deal?"},
-    {WHO_LENA, "Sable runs the city", "now. Took my garage."},
-    {WHO_LENA, "We need cash, wheels", "and respect."},
-    {WHO_KAI, "Then we take it back.", "Piece by piece."},
-    {WHO_LENA, "Find me at the !", "sign. Don't be late."},
+    {WHO_NONE, "NEON BAY", "Prologue: Home", "NEON BAY", "Пролог: Дом"},
+    {WHO_KAI, "Three years gone.", "Same old city.", "Три года не был.", "А тут всё то же."},
+    {WHO_LENA, "Kai Mercer! You", "are finally out.", "Кай Мерсер! Ты", "наконец на воле."},
+    {WHO_KAI, "Lena. Missed you.", "What is going on?", "Лена. Скучал.", "Что тут творится?"},
+    {WHO_LENA, "Sable runs this", "town. Took my bay", "Тут рулит Сейбл.", "Отжал мой гараж."},
+    {WHO_LENA, "We need cash,", "wheels, respect.", "Нужны деньги,", "тачки и уважение."},
+    {WHO_KAI, "Then we take it", "back. Bit by bit.", "Вернём своё.", "Шаг за шагом."},
+    {WHO_LENA, "Meet me at the !", "Don't be late.", "Жду у знака !", "Не опаздывай."},
 };
 static const Line L_C1A[] = {
-    {WHO_NONE, "CHAPTER 1", "Wheels"},
-    {WHO_LENA, "First job: grab any", "car on the street."},
-    {WHO_LENA, "Drive it to the X", "on the beach. Fast."},
-    {WHO_KAI, "Easy money.", ""},
+    {WHO_NONE, "CHAPTER 1", "Wheels", "ГЛАВА 1", "Колёса"},
+    {WHO_LENA, "First job: steal", "any car you see.", "Дело первое:", "угони любую тачку"},
+    {WHO_LENA, "Bring it to the X", "on the beach. Go!", "Пригони её к X", "на пляж. Быстро."},
+    {WHO_KAI, "Easy money.", "", "Лёгкие деньги.", ""},
 };
 static const Line L_C1B[] = {
-    {WHO_LENA, "Clean job, Kai.", ""},
-    {WHO_LENA, "But Sable's people", "saw everything..."},
+    {WHO_LENA, "Clean job, Kai.", "", "Чисто сработано.", ""},
+    {WHO_LENA, "But Sable's guys", "saw everything...", "Но люди Сейбла", "всё видели..."},
 };
 static const Line L_C2A[] = {
-    {WHO_NONE, "CHAPTER 2", "Heat"},
-    {WHO_SABLE, "Mercer. You took", "what's mine."},
-    {WHO_SABLE, "Cops are on the way.", "Enjoy the ride."},
-    {WHO_KAI, "Gotta shake them!", ""},
+    {WHO_NONE, "CHAPTER 2", "Heat", "ГЛАВА 2", "Жара"},
+    {WHO_SABLE, "Mercer. You took", "what is mine.", "Мерсер. Ты взял", "моё."},
+    {WHO_SABLE, "Cops are coming.", "Enjoy the ride.", "Копы уже едут.", "Приятной поездки."},
+    {WHO_KAI, "Gotta shake them!", "", "Надо оторваться!", ""},
 };
 static const Line L_C2B[] = {
-    {WHO_LENA, "You lost them! Meet", "me near the hills."},
+    {WHO_LENA, "You lost them!", "Meet me by hills.", "Ушёл от них!", "Жду тебя у гор."},
 };
 static const Line L_C3A[] = {
-    {WHO_NONE, "CHAPTER 3", "Hill Run"},
-    {WHO_LENA, "See that bike? It's", "yours now."},
-    {WHO_LENA, "Ride it up to the", "mountain lookout X."},
-    {WHO_KAI, "Up the mountain?", "On two wheels?"},
-    {WHO_LENA, "Scared?", ""},
+    {WHO_NONE, "CHAPTER 3", "Hill Run", "ГЛАВА 3", "Горный забег"},
+    {WHO_LENA, "See that bike?", "It is yours now.", "Видишь байк?", "Теперь он твой."},
+    {WHO_LENA, "Ride it up to the", "mountain view X.", "Гони на нём к", "смотровой X."},
+    {WHO_KAI, "Up the mountain?", "On two wheels?", "В горы? На двух", "колёсах?"},
+    {WHO_LENA, "Scared?", "", "Страшно?", ""},
 };
 static const Line L_C3B[] = {
-    {WHO_KAI, "What a view.", "The whole city."},
-    {WHO_LENA, "Now show me what", "that bike can do."},
+    {WHO_KAI, "What a view.", "The whole city.", "Ну и вид.", "Весь город внизу."},
+    {WHO_LENA, "Now show me what", "that bike can do.", "Теперь покажи,", "что умеет байк."},
 };
 static const Line L_C4A[] = {
-    {WHO_NONE, "CHAPTER 4", "Big Air"},
-    {WHO_LENA, "Stunt park is right", "here. Ramps!"},
-    {WHO_LENA, "Sable bet you can't", "fly for 1.4 seconds."},
-    {WHO_KAI, "Hold my helmet.", ""},
+    {WHO_NONE, "CHAPTER 4", "Big Air", "ГЛАВА 4", "Большой прыжок"},
+    {WHO_LENA, "Stunt park right", "here. Ramps!", "Стант-парк прямо", "здесь. Трамплины!"},
+    {WHO_LENA, "Sable bets you", "can't fly 1.4 sec", "Сейбл спорит, что", "не пролетишь 1.4с"},
+    {WHO_KAI, "Hold my helmet.", "", "Подержи шлем.", ""},
 };
 static const Line L_C4B[] = {
-    {WHO_LENA, "HA! Sable just lost", "a fortune on that."},
-    {WHO_KAI, "He won't like it.", ""},
+    {WHO_LENA, "HA! Sable just", "lost a fortune.", "ХА! Сейбл продул", "целое состояние."},
+    {WHO_KAI, "He won't like it.", "", "Он взбесится.", ""},
 };
 static const Line L_C5A[] = {
-    {WHO_NONE, "CHAPTER 5", "Payback"},
-    {WHO_SABLE, "You made me look", "bad, Mercer."},
-    {WHO_KAI, "You did that all", "by yourself."},
-    {WHO_LENA, "His crew's cars are", "everywhere. Wreck 4!"},
+    {WHO_NONE, "CHAPTER 5", "Payback", "ГЛАВА 5", "Расплата"},
+    {WHO_SABLE, "You made me look", "bad, Mercer.", "Ты меня опозорил,", "Мерсер."},
+    {WHO_KAI, "You did that", "all by yourself.", "Ты сам справился,", "без меня."},
+    {WHO_LENA, "His crew's cars", "are out. Wreck 4!", "Машины его банды", "везде. Разбей 4!"},
 };
 static const Line L_C5B[] = {
-    {WHO_SABLE, "This isn't over...", ""},
-    {WHO_KAI, "It is for today.", ""},
-    {WHO_LENA, "Neon Bay is ours.", "The garage is back!"},
-    {WHO_NONE, "THE END", "Free roam unlocked"},
+    {WHO_SABLE, "This isn't over.", "", "Это не конец...", ""},
+    {WHO_KAI, "It is for today.", "", "На сегодня конец.", ""},
+    {WHO_LENA, "Neon Bay is ours.", "The shop is back!", "Neon Bay наш.", "Гараж вернулся!"},
+    {WHO_NONE, "THE END", "Free roam", "КОНЕЦ", "Свободная игра"},
 };
 
 static const Scene SC_INTRO = SCENE(L_INTRO);
@@ -159,14 +171,15 @@ typedef struct {
     uint16_t secs;
     int32_t reward;
     const char* goal;
+    const char* goal_ru;
 } Chapter;
 
 static const Chapter CHAPTERS[] = {
-    {SCENE(L_C1A), SCENE(L_C1B), 36, 25, MS_DELIVER, 76, 57, 110, 500, "Steal a car, go to X"},
-    {SCENE(L_C2A), SCENE(L_C2B), 84, 57, MS_ESCAPE, 0, 0, 90, 800, "Lose the cops!"},
-    {SCENE(L_C3A), SCENE(L_C3B), 20, 9, MS_BIKE, 5, 1, 80, 600, "Bike to lookout X"},
-    {SCENE(L_C4A), SCENE(L_C4B), 30, 1, MS_STUNT, 0, 0, 120, 1000, "Fly 1.4s off a ramp"},
-    {SCENE(L_C5A), SCENE(L_C5B), 36, 9, MS_RAMPAGE, 0, 0, 60, 2000, "Wreck 4 cars!"},
+    {SCENE(L_C1A), SCENE(L_C1B), 36, 25, MS_DELIVER, 76, 57, 110, 500, "Steal a car, to X", "Угони тачку, к X"},
+    {SCENE(L_C2A), SCENE(L_C2B), 84, 57, MS_ESCAPE, 0, 0, 90, 800, "Lose the cops!", "Оторвись от копов!"},
+    {SCENE(L_C3A), SCENE(L_C3B), 20, 9, MS_BIKE, 5, 1, 80, 600, "Bike to lookout X", "Байк к смотровой X"},
+    {SCENE(L_C4A), SCENE(L_C4B), 30, 1, MS_STUNT, 0, 0, 120, 1000, "Fly 1.4s off ramp", "Пролети 1.4с с рампы"},
+    {SCENE(L_C5A), SCENE(L_C5B), 36, 9, MS_RAMPAGE, 0, 0, 60, 2000, "Wreck 4 cars!", "Разбей 4 машины!"},
 };
 #define N_CHAPTERS (int)(sizeof(CHAPTERS) / sizeof(CHAPTERS[0]))
 
@@ -302,7 +315,7 @@ typedef struct {
 
     Gator gators[MAX_GATORS];
 
-    char msg[40];
+    char msg[64];
     uint16_t msg_t;
 
     bool busted;
@@ -421,11 +434,14 @@ static uint8_t tile_region(int tx, int ty) {
 }
 
 static const char* region_name(Game* g, int tx, int ty) {
-    if(tile_at(g, tx, ty) == T_PIER) return "NEON PIER";
-    if((tx - 3) / 8 == GATOR_BX && (ty - 3) / 8 == GATOR_BY && tx >= 3 && ty >= 3) return "GATOR KEY";
-    static const char* const names[] = {
+    if(tile_at(g, tx, ty) == T_PIER) return TR("NEON PIER", "НЕОН-ПИРС");
+    if((tx - 3) / 8 == GATOR_BX && (ty - 3) / 8 == GATOR_BY && tx >= 3 && ty >= 3)
+        return TR("GATOR KEY", "ОСТРОВ АЛЛИГАТОРОВ");
+    static const char* const en[] = {
         "MIDTOWN", "RED RIDGE", "STUNT PARK", "DOWNTOWN", "NEON BEACH", "PALM GROVE", "THE BAYOU", "THE KEYS"};
-    return names[tile_region(tx, ty)];
+    static const char* const ru[] = {
+        "ЦЕНТР", "КРАСНЫЙ ХРЕБЕТ", "СТАНТ-ПАРК", "ДАУНТАУН", "НЕОН-ПЛЯЖ", "ПАЛЬМОВАЯ РОЩА", "БОЛОТА", "ОСТРОВА"};
+    return TR(en, ru)[tile_region(tx, ty)];
 }
 
 static void gen_map(Game* g) {
@@ -646,6 +662,33 @@ static bool save_game(Game* g) {
 
 static void game_reset(Game* g);
 
+#define SETTINGS_PATH  APP_DATA_PATH("settings.bin")
+#define SETTINGS_MAGIC 0x4C534353u // "SCSL"
+
+static bool settings_load(void) {
+    uint32_t d[2] = {0, 0};
+    Storage* st = furi_record_open(RECORD_STORAGE);
+    File* f = storage_file_alloc(st);
+    bool ok = storage_file_open(f, SETTINGS_PATH, FSAM_READ, FSOM_OPEN_EXISTING) &&
+              storage_file_read(f, d, sizeof(d)) == sizeof(d);
+    storage_file_close(f);
+    storage_file_free(f);
+    furi_record_close(RECORD_STORAGE);
+    if(!ok || d[0] != SETTINGS_MAGIC || d[1] > 1) return false;
+    g_lang = (uint8_t)d[1];
+    return true;
+}
+
+static void settings_save(void) {
+    uint32_t d[2] = {SETTINGS_MAGIC, g_lang};
+    Storage* st = furi_record_open(RECORD_STORAGE);
+    File* f = storage_file_alloc(st);
+    if(storage_file_open(f, SETTINGS_PATH, FSAM_WRITE, FSOM_CREATE_ALWAYS)) storage_file_write(f, d, sizeof(d));
+    storage_file_close(f);
+    storage_file_free(f);
+    furi_record_close(RECORD_STORAGE);
+}
+
 static void start_scene(Game* g, const Scene* s, uint8_t after) {
     g->cs = s;
     g->cs_line = 0;
@@ -673,9 +716,9 @@ static void mission_fail(Game* g, const char* why) {
 }
 
 static void mission_pass(Game* g) {
-    char b[40];
+    char b[64];
     g->money += g->m_reward;
-    snprintf(b, sizeof(b), "PASSED! +$%ld", (long)g->m_reward);
+    snprintf(b, sizeof(b), TR("PASSED! +$%ld", "ПРОЙДЕНО! +$%ld"), (long)g->m_reward);
     toast(g, b);
     g->mission = MS_NONE;
     notification_message(g->notif, &sequence_success);
@@ -705,7 +748,7 @@ static void story_start_objective(Game* g) {
     if(c->type == MS_ESCAPE) add_wanted(g, 3);
     if(c->type == MS_BIKE) spawn_parked_near(g, V_BIKE);
     if(c->type == MS_DELIVER) spawn_parked_near(g, V_CAR);
-    toast(g, c->goal);
+    toast(g, TR(c->goal, c->goal_ru));
 }
 
 static void end_scene(Game* g) {
@@ -714,7 +757,7 @@ static void end_scene(Game* g) {
         story_start_objective(g);
     else if(g->cs_after == CA_NEXT) {
         g->chapter++;
-        if(save_game(g)) toast(g, "Autosaved to SD");
+        if(save_game(g)) toast(g, TR("Autosaved to SD", "Автосохранение"));
     }
     g->cs = NULL;
 }
@@ -723,7 +766,7 @@ static void kill_player(Game* g, bool busted) {
     g->busted = busted;
     g->state = ST_DEAD;
     g->dead_t = FPS * 3;
-    mission_fail(g, "Mission failed");
+    mission_fail(g, TR("Mission failed", "Миссия провалена"));
     notification_message(g->notif, &sequence_double_vibro);
 }
 
@@ -763,14 +806,14 @@ static void eject(Game* g, uint8_t kind) {
 
 static void wreck_vehicle(Game* g) {
     eject(g, K_WRECK);
-    toast(g, g->veh == V_BIKE ? "Bike destroyed!" : "Car destroyed!");
+    toast(g, g->veh == V_BIKE ? TR("Bike destroyed!", "Байк разбит!") : TR("Car destroyed!", "Машина разбита!"));
     notification_message(g->notif, &sequence_double_vibro);
     hurt(g, 30);
 }
 
 static void bail(Game* g) {
     eject(g, K_PARKED);
-    toast(g, "BAILED!");
+    toast(g, TR("BAILED!", "ВЫЛЕТЕЛ!"));
     notification_message(g->notif, &sequence_double_vibro);
     hurt(g, 20);
 }
@@ -940,13 +983,13 @@ static bool try_enter_exit(Game* g) {
     if(!best) return false;
     if(best->kind == K_COP) {
         add_wanted(g, 2);
-        toast(g, "Stole a police car!");
+        toast(g, TR("Stole a police car!", "Угнал машину копов!"));
     } else if(best->kind == K_CIV) {
         if(rnd(g) % 100 < 35) {
             add_wanted(g, 1);
-            toast(g, "Carjacking witnessed!");
+            toast(g, TR("Carjacking witnessed!", "Угон заметили!"));
         } else {
-            toast(g, best->veh == V_BIKE ? "Bike stolen" : "Car stolen");
+            toast(g, best->veh == V_BIKE ? TR("Bike stolen", "Байк угнан") : TR("Car stolen", "Тачка угнана"));
         }
     }
     g->px = best->x;
@@ -979,7 +1022,7 @@ static void land(Game* g) {
     else
         g->car_speed *= 0.9f;
     if(bad) {
-        toast(g, "CRASH LANDING!");
+        toast(g, TR("CRASH LANDING!", "ЖЁСТКАЯ ПОСАДКА!"));
         if(g->veh == V_BIKE) {
             bail(g);
         } else {
@@ -994,8 +1037,8 @@ static void land(Game* g) {
     if(air > 18) {
         int bonus = air * 3 + halves * 100 + flips * 300;
         bool insane = (halves >= 2 || flips >= 1) && air > 35;
-        char b[40];
-        snprintf(b, sizeof(b), "%s +$%d", insane ? "INSANE STUNT" : "STUNT", bonus);
+        char b[64];
+        snprintf(b, sizeof(b), "%s +$%d", insane ? TR("INSANE STUNT", "БЕЗУМНЫЙ ТРЮК") : TR("STUNT", "ТРЮК"), bonus);
         toast(g, b);
         g->money += bonus;
         if(g->mission == MS_STUNT && air >= g->m_need_air) mission_pass(g);
@@ -1061,7 +1104,7 @@ static void foot_move(Game* g, bool kl, bool kr, bool ku, bool kd) {
                 notification_message(g->notif, &sequence_single_vibro);
                 if(g->diving && g->air_t > 18) {
                     g->money += 50;
-                    toast(g, "NICE DIVE! +$50");
+                    toast(g, TR("NICE DIVE! +$50", "КЛАССНЫЙ НЫРОК +$50"));
                 }
             }
             g->diving = false;
@@ -1255,7 +1298,7 @@ static void collisions(Game* g) {
                     add_wanted(g, 1);
                     g->car_hp -= 15;
                     g->car_speed *= 0.3f;
-                    toast(g, "Cop car wrecked!");
+                    toast(g, TR("Cop car wrecked!", "Копов разнёс!"));
                 } else if(g->tick % 3 == 0) {
                     g->car_hp -= 1;
                 }
@@ -1309,15 +1352,15 @@ static void collisions(Game* g) {
     int tx = (int)(g->px / TILE), ty = (int)(g->py / TILE);
     if(g->in_car && tile_at(g, tx, ty) == T_SPRAY && g->wanted > 0 && fabsf(g->car_speed) < 1.5f) {
         if(g->mission == MS_ESCAPE) {
-            if(g->msg_t == 0) toast(g, "No cheating! Lose them");
+            if(g->msg_t == 0) toast(g, TR("No cheating! Lose them", "Без читов! Оторвись"));
         } else if(g->money >= 250) {
             g->money -= 250;
             g->wanted = 0;
             g->car_hp = g->veh == V_BIKE ? 60 : 100;
-            toast(g, "Resprayed! -$250");
+            toast(g, TR("Resprayed! -$250", "Перекрашено -$250"));
             notification_message(g->notif, &sequence_success);
         } else if(g->msg_t == 0) {
-            toast(g, "Respray costs $250");
+            toast(g, TR("Respray costs $250", "Покраска стоит $250"));
         }
     }
 }
@@ -1348,7 +1391,7 @@ static void police_logic(Game* g) {
         else if(++g->cool > FPS * 8) {
             g->wanted--;
             g->cool = 0;
-            if(g->wanted == 0) toast(g, "Lost the cops");
+            if(g->wanted == 0) toast(g, TR("Lost the cops", "Копы отстали"));
         }
     } else if(g->tick % (FPS * 2) == 0 && g->hp < 100) {
         g->hp++;
@@ -1373,7 +1416,7 @@ static void mission_logic(Game* g) {
             g->m_story = false;
             if(r == 0) {
                 if(!g->in_car) {
-                    if(g->msg_t == 0) toast(g, "Job needs wheels!");
+                    if(g->msg_t == 0) toast(g, TR("Job needs wheels!", "Нужна тачка!"));
                     return;
                 }
                 if(!find_spot(g, 220, 600, &x, &y, NULL)) return;
@@ -1381,24 +1424,24 @@ static void mission_logic(Game* g) {
                 begin_mission(g, MS_DELIVER, 15 + (int)(d / 14), 200 + (int32_t)d);
                 g->m_tx = x;
                 g->m_ty = y;
-                toast(g, "Deliver it to X!");
+                toast(g, TR("Deliver it to X!", "Пригони к X!"));
             } else if(r == 1) {
                 begin_mission(g, MS_ESCAPE, 80, 700);
                 add_wanted(g, 3);
-                toast(g, "Shake off the cops!");
+                toast(g, TR("Shake off the cops!", "Оторвись от копов!"));
             } else if(r == 2) {
                 begin_mission(g, MS_RAMPAGE, 45, 500);
-                toast(g, "Wreck 4 cars!");
+                toast(g, TR("Wreck 4 cars!", "Разбей 4 машины!"));
             } else {
                 begin_mission(g, MS_STUNT, 90, 600);
                 g->m_need_air = 30;
-                toast(g, "Jump a ramp, 1s air!");
+                toast(g, TR("Jump a ramp, 1s air!", "Прыжок: 1с в воздухе"));
             }
         }
         return;
     }
     if(--g->m_timer <= 0) {
-        mission_fail(g, "Time's up! Failed");
+        mission_fail(g, TR("Time's up! Failed", "Время вышло!"));
         return;
     }
     switch(g->mission) {
@@ -1410,7 +1453,7 @@ static void mission_logic(Game* g) {
             if(g->in_car && g->veh == V_BIKE)
                 mission_pass(g);
             else if(g->msg_t == 0)
-                toast(g, "Come back on a bike!");
+                toast(g, TR("Come back on a bike!", "Нужен байк!"));
         }
         break;
     case MS_ESCAPE:
@@ -1498,7 +1541,7 @@ static void gators_update(Game* g) {
         // bite
         if(hunt && d < 0.75f && g->pz < 0.3f && !g->bite_cd) {
             g->bite_cd = 40;
-            toast(g, "GATOR BITE!");
+            toast(g, TR("GATOR BITE!", "УКУС АЛЛИГАТОРА!"));
             notification_message(g->notif, &sequence_double_vibro);
             hurt(g, 10);
         }
@@ -1506,7 +1549,7 @@ static void gators_update(Game* g) {
         if(g->in_car && d < 0.8f && fabsf(g->car_speed) > 1.4f) {
             a->alive = false;
             a->timer = FPS * 20;
-            toast(g, "Gator flattened!");
+            toast(g, TR("Gator flattened!", "Аллигатора задавил"));
         }
     }
 }
@@ -1517,7 +1560,7 @@ static void kill_gator(Game* g, Gator* a) {
     a->alive = false;
     a->timer = FPS * 20;
     g->money += 40;
-    toast(g, "Gator down! +$40");
+    toast(g, TR("Gator down! +$40", "Аллигатор +$40"));
 }
 
 static void aim_exit(Game* g) {
@@ -1669,7 +1712,7 @@ static bool game_continue(Game* g) {
     g->cam_a = g->pa;
     g->hp = d.hp;
     if(tile_at(g, (int)(g->px / TILE), (int)(g->py / TILE)) == T_WATER) g->swimming = true;
-    toast(g, "Game loaded");
+    toast(g, TR("Game loaded", "Игра загружена"));
     return true;
 }
 
@@ -1733,6 +1776,74 @@ static void game_tick(Game* g) {
     mission_logic(g);
     if(g->state != ST_PLAY) return;
     manage_npcs(g);
+}
+
+
+// ---------------------------------------------------------------- text (own 5x7 font, Latin + Cyrillic)
+
+static bool g_bold = false;
+
+// next glyph from a UTF-8 string; returns NULL at the end
+static const uint8_t* next_glyph(const char** sp) {
+    const unsigned char* s = (const unsigned char*)*sp;
+    if(!*s) return NULL;
+    uint32_t cp;
+    if(*s < 0x80) {
+        cp = *s;
+        s++;
+    } else if((*s & 0xE0) == 0xC0) {
+        if(!s[1]) {
+            *sp = (const char*)(s + 1);
+            return NULL; // cut in the middle of a letter (typewriter)
+        }
+        cp = ((s[0] & 0x1F) << 6) | (s[1] & 0x3F);
+        s += 2;
+    } else {
+        s++;
+        while((*s & 0xC0) == 0x80) s++;
+        cp = '?';
+    }
+    *sp = (const char*)s;
+    if(cp >= 'a' && cp <= 'z') cp -= 32;
+    if(cp >= 0x430 && cp <= 0x44F) cp -= 0x20;
+    if(cp == 0x451) cp = 0x401;
+    if(cp >= 0x410 && cp <= 0x42F) return FONT_CYR[cp - 0x410];
+    if(cp == 0x401) return FONT_CYR[32];
+    if(cp >= 32 && cp < 96) return FONT_ASCII[cp - 32];
+    return FONT_ASCII['?' - 32];
+}
+
+static int txt_width(Canvas* c, const char* s) {
+    UNUSED(c);
+    int n = 0;
+    while(next_glyph(&s)) n++;
+    return n ? n * 6 - 1 : 0;
+}
+
+// x = left, y = baseline (like canvas_draw_str)
+static void txt_draw(Canvas* c, int x, int y, const char* s) {
+    int top = y - (g_bold ? 8 : 7);
+    const uint8_t* gl;
+    while((gl = next_glyph(&s))) {
+        for(int r = 0; r < 7; r++)
+            for(int b = 0; b < 5; b++)
+                if(gl[r] & (1 << (4 - b))) {
+                    int px = x + b, py = top + r;
+                    if(px >= 0 && py >= 0 && px < 128 && py < 64) canvas_draw_dot(c, px, py);
+                    if(g_bold && px >= 0 && px < 128 && py + 1 >= 0 && py + 1 < 64) canvas_draw_dot(c, px, py + 1);
+                }
+        x += 6;
+    }
+}
+
+static void txt_aligned(Canvas* c, int x, int y, Align h, Align v, const char* s) {
+    int w = txt_width(c, s);
+    if(h == AlignCenter) x -= w / 2;
+    if(h == AlignRight) x -= w;
+    int base = y;
+    if(v == AlignCenter) base = y + 4;
+    if(v == AlignTop) base = y + 7;
+    txt_draw(c, x, base, s);
 }
 
 // ---------------------------------------------------------------- canvas helpers
@@ -3274,13 +3385,13 @@ static void canvas_bmp(Canvas* c, const Bmp* b, int x0, int y0) {
 
 static void draw_hud(Canvas* cv, Game* g) {
     char b[24];
-    canvas_set_font(cv, FontSecondary);
+    g_bold = false;
     snprintf(b, sizeof(b), "$%06ld", (long)g->money);
-    int w = canvas_string_width(cv, b);
+    int w = txt_width(cv, b);
     canvas_set_color(cv, ColorWhite);
     box(cv, SCR_W - w - 4, 0, w + 4, 23);
     canvas_set_color(cv, ColorBlack);
-    canvas_draw_str_aligned(cv, SCR_W - 1, 0, AlignRight, AlignTop, b);
+    txt_aligned(cv, SCR_W - 1, 0, AlignRight, AlignTop, b);
     int hp = g->in_car ? g->car_hp * 100 / (g->veh == V_BIKE ? 60 : 100) : g->hp;
     if(hp < 0) hp = 0;
     int bx = SCR_W - 30;
@@ -3302,14 +3413,14 @@ static void draw_hud(Canvas* cv, Game* g) {
 
     if(g->mission != MS_NONE) {
         if(g->mission == MS_RAMPAGE)
-            snprintf(b, sizeof(b), "%d/4 %lds", g->m_count, (long)(g->m_timer / FPS));
+            snprintf(b, sizeof(b), TR("%d/4 %lds", "%d/4 %ldс"), g->m_count, (long)(g->m_timer / FPS));
         else
-            snprintf(b, sizeof(b), "%lds", (long)(g->m_timer / FPS));
-        int tw = canvas_string_width(cv, b);
+            snprintf(b, sizeof(b), TR("%lds", "%ldс"), (long)(g->m_timer / FPS));
+        int tw = txt_width(cv, b);
         canvas_set_color(cv, ColorWhite);
         box(cv, 0, 0, tw + 4, 10);
         canvas_set_color(cv, ColorBlack);
-        canvas_draw_str(cv, 1, 8, b);
+        txt_draw(cv, 1, 8, b);
     }
     if(g->aiming) {
         // crosshair with a white rim so it reads on any background
@@ -3344,21 +3455,21 @@ static void draw_hud(Canvas* cv, Game* g) {
         canvas_bmp(cv, ic, 1, y0);
     }
     if(g->in_car && g->pz > 0 && g->air_t > 10) {
-        snprintf(b, sizeof(b), "AIR %ld.%lds", (long)(g->air_t / FPS), (long)((g->air_t % FPS) / 3));
-        int tw = canvas_string_width(cv, b);
+        snprintf(b, sizeof(b), TR("AIR %ld.%lds", "ПОЛЁТ %ld.%ldс"), (long)(g->air_t / FPS), (long)((g->air_t % FPS) / 3));
+        int tw = txt_width(cv, b);
         canvas_set_color(cv, ColorWhite);
         box(cv, 64 - tw / 2 - 2, 12, tw + 4, 10);
         canvas_set_color(cv, ColorBlack);
-        canvas_draw_str_aligned(cv, 64, 20, AlignCenter, AlignBottom, b);
+        txt_aligned(cv, 64, 20, AlignCenter, AlignBottom, b);
     }
     if(g->msg_t) {
-        int tw = canvas_string_width(cv, g->msg) + 6;
+        int tw = txt_width(cv, g->msg) + 6;
         int x = (SCR_W - tw) / 2;
         canvas_set_color(cv, ColorWhite);
         box(cv, x, 24, tw, 11);
         canvas_set_color(cv, ColorBlack);
         frame(cv, x, 24, tw, 11);
-        canvas_draw_str_aligned(cv, SCR_W / 2, 33, AlignCenter, AlignBottom, g->msg);
+        txt_aligned(cv, SCR_W / 2, 33, AlignCenter, AlignBottom, g->msg);
     }
     if(g->hurt_flash) {
         frame(cv, 0, 0, SCR_W, SCR_H);
@@ -3368,13 +3479,13 @@ static void draw_hud(Canvas* cv, Game* g) {
 
 static void draw_cut_ui(Canvas* cv, Game* g) {
     const Line* l = &g->cs->lines[g->cs_line];
-    char a[24], b[24];
-    int la = strlen(l->a), lb = strlen(l->b);
+    char a[48], b[48];
+    int la = strlen(LA(l)), lb = strlen(LB(l));
     int shown = g->cs_t;
-    snprintf(a, sizeof(a), "%.*s", shown < la ? shown : la, l->a);
+    snprintf(a, sizeof(a), "%.*s", shown < la ? shown : la, LA(l));
     int sb = shown - la;
     if(sb < 0) sb = 0;
-    snprintf(b, sizeof(b), "%.*s", sb < lb ? sb : lb, l->b);
+    snprintf(b, sizeof(b), "%.*s", sb < lb ? sb : lb, LB(l));
 
     if(l->who == WHO_NONE) {
         canvas_set_color(cv, ColorWhite);
@@ -3382,88 +3493,140 @@ static void draw_cut_ui(Canvas* cv, Game* g) {
         canvas_set_color(cv, ColorBlack);
         frame(cv, 10, 18, 108, 30);
         frame(cv, 12, 20, 104, 26);
-        canvas_set_font(cv, FontPrimary);
-        canvas_draw_str_aligned(cv, 64, 30, AlignCenter, AlignCenter, l->a);
-        canvas_set_font(cv, FontSecondary);
-        canvas_draw_str_aligned(cv, 64, 40, AlignCenter, AlignCenter, l->b);
+        g_bold = true;
+        txt_aligned(cv, 64, 30, AlignCenter, AlignCenter, LA(l));
+        g_bold = false;
+        txt_aligned(cv, 64, 40, AlignCenter, AlignCenter, LB(l));
     } else {
         canvas_set_color(cv, ColorWhite);
-        box(cv, 0, 39, SCR_W, 25);
+        box(cv, 0, 37, SCR_W, 27);
         canvas_set_color(cv, ColorBlack);
+        hline(cv, 0, SCR_W - 1, 37);
         hline(cv, 0, SCR_W - 1, 39);
-        hline(cv, 0, SCR_W - 1, 41);
         const Bmp* p = l->who == WHO_KAI ? &P_KAI : (l->who == WHO_LENA ? &P_LENA : &P_SABLE);
-        canvas_bmp(cv, p, 1, 43);
-        canvas_set_font(cv, FontPrimary);
-        canvas_draw_str(cv, 24, 50, l->who == WHO_KAI ? "KAI" : (l->who == WHO_LENA ? "LENA" : "SABLE"));
-        canvas_set_font(cv, FontSecondary);
-        canvas_draw_str(cv, 24, 56, a);
-        canvas_draw_str(cv, 24, 63, b);
+        canvas_bmp(cv, p, 1, 42);
+        g_bold = true;
+        txt_draw(cv, 24, 47, l->who == WHO_KAI ? TR("KAI", "КАЙ") : (l->who == WHO_LENA ? TR("LENA", "ЛЕНА") : TR("SABLE", "СЕЙБЛ")));
+        g_bold = false;
+        txt_draw(cv, 24, 55, a);
+        txt_draw(cv, 24, 63, b);
     }
     if(shown >= la + lb && ((g->tick / 10) & 1)) {
-        canvas_set_font(cv, FontSecondary);
-        canvas_draw_str(cv, 121, 50, ">");
+        g_bold = false;
+        txt_draw(cv, 122, 47, ">");
     }
 }
 
 
-static const char* const HELP_LINES[] = {
+static const char* const HELP_EN[] = {
     "- ON FOOT -",
-    "Up/Down   walk / back",
-    "L/R       turn",
-    "OK        enter car,",
-    "          shoot/punch",
-    "Back      jump",
-    "hold Back weapon wheel",
-    " wheel: Up pistol",
-    "  R shotgun  L SMG",
-    "  Down fists",
-    "hold OK   aim (armed)",
-    "          else map",
-    "- FIRST PERSON AIM -",
-    "L/R       turn",
-    "Up/Down   look up/down",
-    "OK        fire",
-    "hold OK   SMG auto",
-    "Back      exit aim",
+    "Up/Down  walk",
+    "Left/Right  turn",
+    "OK  get in a car,",
+    "    else shoot/punch",
+    "Back  jump",
+    "hold Back: weapons",
+    " Up    pistol",
+    " Right shotgun",
+    " Left  SMG",
+    " Down  fists",
+    "hold OK: aim (gun)",
+    "  or map (no gun)",
+    "- AIM (1ST PERSON) -",
+    "Left/Right  turn",
+    "Up/Down  look",
+    "OK  fire",
+    "hold OK  SMG burst",
+    "Back  exit aim",
     "- DRIVING -",
-    "Up        gas",
-    "Down      brake/reverse",
-    "L/R       steer",
-    "OK        get out",
-    "Back      pause",
-    "hold OK   map",
+    "Up  gas",
+    "Down  brake/reverse",
+    "Left/Right  steer",
+    "OK  get out",
+    "Back  pause",
+    "hold OK  map",
     "- AIR & STUNTS -",
-    "L/R       spin",
-    "Up/Down   flip (bike)",
-    "land straight or crash",
+    "Left/Right  spin",
+    "Up/Down  flip (bike)",
+    "Land straight!",
     "- WATER -",
-    "walk off the pier",
-    " or Back on pier: dive",
-    "Up        swim",
-    "Back      pause",
-    "- MAP / MENUS -",
-    "map: OK back, Back menu",
-    "cutscene: OK next,",
-    "          Back skip",
-    "Save in pause menu.",
-    "Autosave after chapter",
+    "Walk off the pier",
+    " or Back on it: dive",
+    "Up  swim",
+    "Back  pause",
+    "- MAP & MENUS -",
+    "Map: OK back,",
+    "     Back = menu",
+    "Scene: OK next,",
+    "       Back skip",
+    "Save: pause menu.",
+    "Autosave: chapters",
 };
-#define N_HELP (int)(sizeof(HELP_LINES) / sizeof(HELP_LINES[0]))
+static const char* const HELP_RU[] = {
+    "- ПЕШКОМ -",
+    "Вверх/Вниз  ходьба",
+    "Влево/Вправо поворот",
+    "OK  сесть в машину,",
+    "    иначе выстрел",
+    "Back  прыжок",
+    "держать Back: оружие",
+    " Вверх  пистолет",
+    " Вправо дробовик",
+    " Влево  ПП",
+    " Вниз   кулаки",
+    "держать OK: прицел",
+    "  без оружия: карта",
+    "- ПРИЦЕЛ -",
+    "Влево/Вправо поворот",
+    "Вверх/Вниз  взгляд",
+    "OK  выстрел",
+    "держать OK: очередь",
+    "Back  выйти",
+    "- ВОЖДЕНИЕ -",
+    "Вверх  газ",
+    "Вниз  тормоз/назад",
+    "Влево/Вправо  руль",
+    "OK  выйти",
+    "Back  пауза",
+    "держать OK: карта",
+    "- ТРЮКИ -",
+    "Влево/Вправо: крутка",
+    "Вверх/Вниз: сальто",
+    "Садись ровно!",
+    "- ВОДА -",
+    "Сойди с пирса или",
+    " Back на нём: нырок",
+    "Вверх  плыть",
+    "Back  пауза",
+    "- КАРТА И МЕНЮ -",
+    "Карта: OK назад,",
+    "      Back - меню",
+    "Сцена: OK дальше,",
+    "       Back пропуск",
+    "Сохранить: пауза.",
+    "Автосейв после главы",
+};
+#define HELP_LINES (g_lang ? HELP_RU : HELP_EN)
+#define N_HELP (int)(sizeof(HELP_EN) / sizeof(HELP_EN[0]))
 #define HELP_ROWS 6
 
-static const char* const TITLE_ITEMS[] = {"CONTINUE", "NEW GAME", "CONTROLS", "QUIT"};
-static const char* const PAUSE_ITEMS[] = {"RESUME", "SAVE GAME", "MAP", "CONTROLS", "QUIT TO MENU"};
+#define N_TITLE_ITEMS 5
+static const char* const TITLE_EN[N_TITLE_ITEMS] = {"CONTINUE", "NEW GAME", "CONTROLS", "LANGUAGE", "QUIT"};
+static const char* const TITLE_RU[N_TITLE_ITEMS] = {"ПРОДОЛЖИТЬ", "НОВАЯ ИГРА", "УПРАВЛЕНИЕ", "ЯЗЫК", "ВЫХОД"};
+static const char* const PAUSE_EN[] = {"RESUME", "SAVE GAME", "MAP", "CONTROLS", "QUIT TO MENU"};
+static const char* const PAUSE_RU[] = {"ПРОДОЛЖИТЬ", "СОХРАНИТЬ", "КАРТА", "УПРАВЛЕНИЕ", "В МЕНЮ"};
+#define TITLE_ITEMS (g_lang ? TITLE_RU : TITLE_EN)
+#define PAUSE_ITEMS (g_lang ? PAUSE_RU : PAUSE_EN)
 
 static void draw_menu_list(Canvas* c, const char* const* items, int n, int sel, int x, int y, int w, bool dim0) {
-    canvas_set_font(c, FontSecondary);
+    g_bold = false;
     for(int i = 0; i < n; i++) {
-        int yy = y + i * 10;
+        int yy = y + i * 9;
         if(i == sel) {
-            box(c, x, yy - 8, w, 10);
+            box(c, x, yy - 8, w, 9);
             canvas_set_color(c, ColorWhite);
         }
-        canvas_draw_str(c, x + 4, yy, items[i]);
+        txt_draw(c, x + 4, yy, items[i]);
         if(i == 0 && dim0) { // greyed out
             for(int k = x + 4; k < x + w - 4; k += 2) dot(c, k, yy - 3);
         }
@@ -3473,23 +3636,23 @@ static void draw_menu_list(Canvas* c, const char* const* items, int n, int sel, 
 
 static void draw_help(Canvas* c, Game* g) {
     canvas_clear(c);
-    canvas_set_font(c, FontPrimary);
-    canvas_draw_str(c, 2, 9, "CONTROLS");
-    canvas_set_font(c, FontSecondary);
+    g_bold = true;
+    txt_draw(c, 2, 9, TR("CONTROLS", "УПРАВЛЕНИЕ"));
+    g_bold = false;
     char b[12];
     snprintf(b, sizeof(b), "%d/%d", g->help_scroll + 1, N_HELP - HELP_ROWS + 1);
-    canvas_draw_str_aligned(c, 126, 9, AlignRight, AlignBottom, b);
+    txt_aligned(c, 126, 9, AlignRight, AlignBottom, b);
     hline(c, 0, SCR_W - 1, 11);
     for(int i = 0; i < HELP_ROWS; i++) {
         int k = g->help_scroll + i;
         if(k >= N_HELP) break;
         const char* l = HELP_LINES[k];
         if(l[0] == '-') {
-            canvas_set_font(c, FontPrimary);
-            canvas_draw_str(c, 2, 21 + i * 9, l);
-            canvas_set_font(c, FontSecondary);
+            g_bold = true;
+            txt_draw(c, 2, 20 + i * 8, l);
+            g_bold = false;
         } else {
-            canvas_draw_str(c, 2, 21 + i * 9, l);
+            txt_draw(c, 2, 20 + i * 8, l);
         }
     }
     // scroll bar
@@ -3499,41 +3662,63 @@ static void draw_help(Canvas* c, Game* g) {
     box(c, 125, bar_y, 3, bar_h);
 }
 
+
+static void draw_lang(Canvas* c, Game* g) {
+    render_title(g);
+    canvas_draw_xbm(c, 0, 0, SCR_W, SCR_H, g->fb);
+    canvas_set_color(c, ColorWhite);
+    box(c, 20, 10, 88, 46);
+    canvas_set_color(c, ColorBlack);
+    frame(c, 20, 10, 88, 46);
+    frame(c, 22, 12, 84, 42);
+    txt_aligned(c, 64, 19, AlignCenter, AlignCenter, "LANGUAGE/ЯЗЫК");
+    static const char* const items[2] = {"ENGLISH", "РУССКИЙ"};
+    for(int i = 0; i < 2; i++) {
+        int y = 36 + i * 11;
+        if(g->menu_sel == i) {
+            box(c, 30, y - 8, 68, 10);
+            canvas_set_color(c, ColorWhite);
+        }
+        txt_aligned(c, 64, y, AlignCenter, AlignBottom, items[i]);
+        canvas_set_color(c, ColorBlack);
+    }
+}
+
 static void draw_title(Canvas* c, Game* g) {
     render_title(g);
     canvas_draw_xbm(c, 0, 0, SCR_W, SCR_H, g->fb);
     canvas_set_color(c, ColorWhite);
-    box(c, 0, 0, SCR_W, 20);
+    box(c, 0, 0, SCR_W, 19);
     canvas_set_color(c, ColorBlack);
-    box(c, 0, 19, SCR_W, 1);
-    canvas_set_font(c, FontPrimary);
-    canvas_draw_str_aligned(c, 64, 7, AlignCenter, AlignCenter, "STREET CHAOS");
-    canvas_set_font(c, FontSecondary);
-    canvas_draw_str_aligned(c, 64, 15, AlignCenter, AlignCenter, "Neon Bay Stories");
+    box(c, 0, 18, SCR_W, 1);
+    g_bold = true;
+    txt_aligned(c, 64, 5, AlignCenter, AlignCenter, "STREET CHAOS");
+    g_bold = false;
+    txt_aligned(c, 64, 13, AlignCenter, AlignCenter, TR("Neon Bay Stories", "Истории Neon Bay"));
     canvas_set_color(c, ColorWhite);
-    box(c, 70, 22, 58, 42);
+    box(c, 60, 19, 68, 45);
     canvas_set_color(c, ColorBlack);
-    frame(c, 70, 22, 58, 42);
-    draw_menu_list(c, TITLE_ITEMS, 4, g->menu_sel, 71, 32, 56, !g->has_save);
+    frame(c, 60, 19, 68, 45);
+    draw_menu_list(c, TITLE_ITEMS, N_TITLE_ITEMS, g->menu_sel, 61, 26, 66, !g->has_save);
 }
 
 static void draw_map_ui(Canvas* c, Game* g) {
     char b[16];
-    canvas_set_font(c, FontSecondary);
-    canvas_draw_str(c, 1, 8, "NEON");
-    canvas_draw_str(c, 1, 16, "BAY");
+    g_bold = false;
+    txt_draw(c, 1, 8, "NEON");
+    txt_draw(c, 1, 17, "BAY");
     if(g->chapter < N_CHAPTERS)
-        snprintf(b, sizeof(b), "Ch %d/%d", g->chapter + 1, N_CHAPTERS);
+        snprintf(b, sizeof(b), TR("Ch%d/%d", "Гл%d/%d"), g->chapter + 1, N_CHAPTERS);
     else
-        snprintf(b, sizeof(b), "Done!");
-    canvas_draw_str(c, 1, 30, b);
+        snprintf(b, sizeof(b), "%s", TR("Done!", "Всё!"));
+    txt_draw(c, 1, 30, b);
     snprintf(b, sizeof(b), "$%ld", (long)g->money);
-    canvas_draw_str(c, 1, 40, b);
-    canvas_draw_str(c, 98, 8, "+ plot");
-    canvas_draw_str(c, 98, 17, "o job");
-    canvas_draw_str(c, 98, 26, "x goal");
-    canvas_draw_str(c, 98, 35, "# hill");
-    canvas_draw_str(c, 98, 62, "OK:x");
+    txt_draw(c, 1, 40, b);
+    txt_draw(c, 98, 8, TR("+plot", "+сюж"));
+    txt_draw(c, 98, 17, TR("o job", "o раб"));
+    txt_draw(c, 98, 26, TR("x aim", "x цел"));
+    txt_draw(c, 98, 35, TR("#hill", "#горы"));
+    txt_draw(c, 98, 62, "OK:x");
 }
 
 static void draw_wheel(Canvas* c, Game* g) {
@@ -3555,19 +3740,25 @@ static void draw_wheel(Canvas* c, Game* g) {
         }
         canvas_bmp(c, b, x, y);
     }
-    canvas_set_font(c, FontSecondary);
-    canvas_draw_str_aligned(c, 64, 36, AlignCenter, AlignCenter, WEAPON_NAME[g->wheel_sel]);
+    g_bold = false;
+    const char* nm = WEAPON_NAME[g->wheel_sel];
+    int tw = txt_width(c, nm);
+    canvas_set_color(c, ColorWhite);
+    box(c, 64 - tw / 2 - 3, 0, tw + 6, 9);
+    canvas_set_color(c, ColorBlack);
+    frame(c, 64 - tw / 2 - 3, 0, tw + 6, 9);
+    txt_aligned(c, 64, 8, AlignCenter, AlignBottom, nm);
 }
 
 static void draw_pause(Canvas* c, Game* g) {
     canvas_set_color(c, ColorWhite);
-    box(c, 24, 4, 80, 60);
+    box(c, 26, 6, 76, 58);
     canvas_set_color(c, ColorBlack);
-    frame(c, 24, 4, 80, 60);
-    canvas_set_font(c, FontPrimary);
-    canvas_draw_str_aligned(c, 64, 11, AlignCenter, AlignCenter, "PAUSED");
-    hline(c, 25, 102, 16);
-    draw_menu_list(c, PAUSE_ITEMS, 5, g->menu_sel, 25, 26, 78, false);
+    frame(c, 26, 6, 76, 58);
+    g_bold = true;
+    txt_aligned(c, 64, 11, AlignCenter, AlignCenter, TR("PAUSED", "ПАУЗА"));
+    hline(c, 27, 100, 16);
+    draw_menu_list(c, PAUSE_ITEMS, 5, g->menu_sel, 27, 26, 74, false);
 }
 
 static void draw_dead(Canvas* c, Game* g) {
@@ -3576,11 +3767,11 @@ static void draw_dead(Canvas* c, Game* g) {
     canvas_set_color(c, ColorBlack);
     frame(c, 14, 20, 100, 28);
     frame(c, 16, 22, 96, 24);
-    canvas_set_font(c, FontPrimary);
-    canvas_draw_str_aligned(c, 64, 31, AlignCenter, AlignCenter, g->busted ? "BUSTED" : "WASTED");
-    canvas_set_font(c, FontSecondary);
-    canvas_draw_str_aligned(
-        c, 64, 41, AlignCenter, AlignCenter, g->busted ? "cops took 30% cash" : "hospital bill $100");
+    g_bold = true;
+    txt_aligned(c, 64, 31, AlignCenter, AlignCenter, g->busted ? TR("ARRESTED", "АРЕСТОВАН") : TR("KNOCKED OUT", "ВЫРУБИЛИ"));
+    g_bold = false;
+    txt_aligned(
+        c, 64, 41, AlignCenter, AlignCenter, g->busted ? TR("cops took 30%", "копы взяли 30%") : TR("hospital -$100", "больница -$100"));
 }
 
 static void draw_cb(Canvas* c, void* ctx) {
@@ -3591,6 +3782,7 @@ static void draw_cb(Canvas* c, void* ctx) {
     switch(g->state) {
     case ST_TITLE: draw_title(c, g); break;
     case ST_HELP: draw_help(c, g); break;
+    case ST_LANG: draw_lang(c, g); break;
     case ST_CUT:
         render_cut(g);
         canvas_draw_xbm(c, 0, 0, SCR_W, SCR_H, g->fb);
@@ -3629,7 +3821,7 @@ static void timer_cb(void* ctx) {
 
 static void cut_advance(Game* g) {
     const Line* l = &g->cs->lines[g->cs_line];
-    int total = strlen(l->a) + strlen(l->b);
+    int total = strlen(LA(l)) + strlen(LB(l));
     if(g->cs_t < total) {
         g->cs_t = total;
         return;
@@ -3683,6 +3875,10 @@ static void handle_key(Game* g, InputEvent* in) {
     }
     // menus: Up/Down also auto-repeat
     bool nav = in->type == InputTypeShort || in->type == InputTypeRepeat;
+    if(nav && g->state == ST_LANG && (in->key == InputKeyUp || in->key == InputKeyDown)) {
+        g->menu_sel ^= 1;
+        return;
+    }
     if(nav && (g->state == ST_TITLE || g->state == ST_PAUSE || g->state == ST_HELP) &&
        (in->key == InputKeyUp || in->key == InputKeyDown)) {
         int dir = in->key == InputKeyUp ? -1 : 1;
@@ -3690,9 +3886,9 @@ static void handle_key(Game* g, InputEvent* in) {
             int sc = g->help_scroll + dir;
             if(sc >= 0 && sc <= N_HELP - HELP_ROWS) g->help_scroll = sc;
         } else {
-            int n = g->state == ST_TITLE ? 4 : 5;
+            int n = g->state == ST_TITLE ? N_TITLE_ITEMS : 5;
             g->menu_sel = (g->menu_sel + n + dir) % n;
-            if(g->state == ST_TITLE && g->menu_sel == 0 && !g->has_save) g->menu_sel = dir > 0 ? 1 : 3;
+            if(g->state == ST_TITLE && g->menu_sel == 0 && !g->has_save) g->menu_sel = dir > 0 ? 1 : n - 1;
         }
         return;
     }
@@ -3702,13 +3898,17 @@ static void handle_key(Game* g, InputEvent* in) {
         if(in->key == InputKeyOk) {
             switch(g->menu_sel) {
             case 0:
-                if(!game_continue(g)) toast(g, "No save found");
+                if(!game_continue(g)) toast(g, TR("No save found", "Нет сохранения"));
                 break;
             case 1: game_reset(g); break;
             case 2:
                 g->help_back = ST_TITLE;
                 g->help_scroll = 0;
                 g->state = ST_HELP;
+                break;
+            case 3:
+                g->state = ST_LANG;
+                g->menu_sel = g_lang;
                 break;
             default: g->want_exit = true; break;
             }
@@ -3718,6 +3918,16 @@ static void handle_key(Game* g, InputEvent* in) {
         break;
     case ST_HELP:
         if(in->key == InputKeyOk || in->key == InputKeyBack) g->state = g->help_back;
+        break;
+    case ST_LANG:
+        if(in->key == InputKeyOk || in->key == InputKeyBack) {
+            if(in->key == InputKeyOk) {
+                g_lang = g->menu_sel;
+                settings_save();
+            }
+            g->state = ST_TITLE;
+            g->menu_sel = g->has_save ? 0 : 1;
+        }
         break;
     case ST_PLAY:
         if(in->key == InputKeyOk) {
@@ -3739,7 +3949,7 @@ static void handle_key(Game* g, InputEvent* in) {
             switch(g->menu_sel) {
             case 0: g->state = ST_PLAY; break;
             case 1:
-                toast(g, save_game(g) ? "Saved to SD card" : "Save failed!");
+                toast(g, save_game(g) ? TR("Saved to SD card", "Сохранено на SD") : TR("Save failed!", "Ошибка сохранения!"));
                 g->state = ST_PLAY;
                 break;
             case 2: g->state = ST_MAP; break;
@@ -3794,6 +4004,10 @@ int32_t street_chaos_app(void* p) {
         SaveData d;
         g->has_save = save_read(&d);
         g->menu_sel = g->has_save ? 0 : 1;
+        if(!settings_load()) { // first launch: pick a language before anything else
+            g->state = ST_LANG;
+            g->menu_sel = 0;
+        }
     }
 
     ViewPort* vp = view_port_alloc();
@@ -3811,7 +4025,7 @@ int32_t street_chaos_app(void* p) {
         furi_mutex_acquire(g->mutex, FuriWaitForever);
         if(e.type == EvKey) {
             handle_key(g, &e.input);
-        } else if(g->state == ST_TITLE) {
+        } else if(g->state == ST_TITLE || g->state == ST_LANG || g->state == ST_HELP) {
             g->tick++;
             g->pa = wrapf(g->pa + 0.01f);
         } else {
