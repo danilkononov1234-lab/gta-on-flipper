@@ -7,6 +7,6 @@ App(
     stack_size=4 * 1024,
     fap_category="Games",
     fap_icon="icon.png",
-    fap_version="2.0",
-    fap_description="3D third-person open-world crime sandbox: steal cars, do missions, escape the cops.",
+    fap_version="3.0",
+    fap_description="3D open-world crime story: cars, bikes, stunts, mountains, cops.",
 )
