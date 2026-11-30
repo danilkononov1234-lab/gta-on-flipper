@@ -209,6 +209,80 @@ static const char* const TREE_R[] = {
 };
 static const Bmp TREE = {14, 14, TREE_R};
 
+static const char* const SPLASH_R[] = {
+    " .   #    .  ",
+    "#  #  . #  # ",
+    " # .# . #. # ",
+    "  #.#...#.#  ",
+    " #.........# ",
+    "#...........#",
+    "#############",
+};
+static const Bmp SPLASH = {13, 7, SPLASH_R};
+
+static const char* const SPLASH2_R[] = {
+    "   .  #  .   ",
+    "  #  ...  #  ",
+    "   #.....#   ",
+    "  #.......#  ",
+    " #.........# ",
+    "#############",
+};
+static const Bmp SPLASH2 = {13, 6, SPLASH2_R};
+
+static const char* const POST_R[] = {
+    "###",
+    "#:#",
+    "#:#",
+    "#:#",
+    "#:#",
+    "#:#",
+    "#:#",
+    "###",
+};
+static const Bmp POST = {3, 8, POST_R};
+
+static const char* const I_FIST_R[] = {
+    " ###### ",
+    "#.#.#.##",
+    "#......#",
+    "#.##...#",
+    "#......#",
+    " #....# ",
+    "  ####  ",
+};
+static const Bmp I_FIST = {8, 7, I_FIST_R};
+
+static const char* const I_PISTOL_R[] = {
+    "###########",
+    "#.........#",
+    "####...####",
+    "   #..#    ",
+    "   #..#    ",
+    "   ####    ",
+};
+static const Bmp I_PISTOL = {11, 6, I_PISTOL_R};
+
+static const char* const I_SHOTGUN_R[] = {
+    "################",
+    "#..............#",
+    "#####..#########",
+    "    #...#       ",
+    "    #....#      ",
+    "     ####       ",
+};
+static const Bmp I_SHOTGUN = {16, 6, I_SHOTGUN_R};
+
+static const char* const I_SMG_R[] = {
+    "############ ",
+    "#..........##",
+    "####.#.##### ",
+    "   #.# #.#   ",
+    "   #.# ###   ",
+    "   ###       ",
+};
+static const Bmp I_SMG = {13, 6, I_SMG_R};
+
 static const char* const CASH_R[] = {
     "#######",
     "#.###.#",

@@ -37,7 +37,7 @@ typedef struct {
 #endif
 #define PI_F ((float)M_PI)
 
-enum { T_ROAD, T_BUILD, T_PARK, T_WATER, T_SPRAY, T_ROCK, T_DIRT, T_RAMP, T_SAND };
+enum { T_ROAD, T_BUILD, T_PARK, T_WATER, T_SPRAY, T_ROCK, T_DIRT, T_RAMP, T_SAND, T_PIER };
 enum { R_CITY, R_HILLS, R_STUNT, R_DOWNTOWN, R_BEACH, R_SUBURB, R_SWAMP, R_KEYS };
 enum { K_NONE, K_CIV, K_PARKED, K_COP, K_WRECK };
 enum { V_CAR, V_BIKE };
@@ -52,6 +52,19 @@ static const int8_t SPRAYS[3][2] = {{20, 33}, {36, 49}, {52, 25}};
 static const int8_t RAMPS[][2] = {
     {36, 10}, {44, 41}, {13, 33}, {9, 13}, {28, 4}, {31, 5}, {29, 7}, {32, 7}};
 #define N_RAMPS (int)(sizeof(RAMPS) / sizeof(RAMPS[0]))
+
+// Neon Pier sticks out into the ocean east of the beach
+#define PIER_X0 91
+#define PIER_X1 92
+#define PIER_Y0 45
+#define PIER_Y1 46
+// Gator Key: swamp island block (tiles 19..24 x 75..80)
+#define GATOR_BX 2
+#define GATOR_BY 9
+#define MAX_GATORS 5
+
+enum { W_FIST, W_PISTOL, W_SHOTGUN, W_SMG, W_COUNT };
+static const char* const WEAPON_NAME[W_COUNT] = {"FISTS", "PISTOL", "SHOTGUN", "SMG"};
 
 // ---------------------------------------------------------------- story
 
@@ -160,12 +173,22 @@ typedef struct {
     uint8_t kind;
     uint8_t veh;
     uint16_t timer; // wait / wreck lifetime
+    uint8_t hits;   // bullet damage taken
 } Npc;
 
 typedef struct {
     int16_t x, y;
     bool active;
 } Cash;
+
+typedef struct {
+    float x, y, ang; // tile units
+    float hx, hy;    // home
+    float ph;
+    int8_t hp;
+    uint16_t timer; // wander re-think / respawn countdown
+    bool alive;
+} Gator;
 
 typedef struct {
     float x, y, d;
@@ -247,6 +270,25 @@ typedef struct {
     float cs_ang;
     bool cs_lena, cs_sable;
 
+    // on-foot moves
+    bool swimming, diving;
+    float foot_v;   // horizontal speed while airborne on foot
+    float dive_p;   // body pitch during a dive
+    uint16_t walk_t; // ticks walked continuously (running after a while)
+    uint8_t splash_t;
+    float splash_x, splash_y;
+    uint8_t region;
+    uint8_t bite_cd;
+
+    // weapons
+    uint8_t weapon, wheel_sel;
+    bool wheel_open;
+    uint8_t fire_cd, muzzle_t, punch_t;
+    float tr_x0, tr_y0, tr_x1, tr_y1;
+    uint8_t tr_t;
+
+    Gator gators[MAX_GATORS];
+
     char msg[40];
     uint16_t msg_t;
 
@@ -316,7 +358,8 @@ static inline uint8_t tile_at(Game* g, int tx, int ty) {
 }
 
 static inline bool passable(uint8_t t) {
-    return t == T_ROAD || t == T_PARK || t == T_SPRAY || t == T_DIRT || t == T_RAMP || t == T_SAND;
+    return t == T_ROAD || t == T_PARK || t == T_SPRAY || t == T_DIRT || t == T_RAMP || t == T_SAND ||
+           t == T_PIER;
 }
 
 static inline bool drivable(uint8_t t) {
@@ -362,6 +405,14 @@ static uint8_t tile_region(int tx, int ty) {
     if(bx < 0) bx = 0;
     if(by < 0) by = 0;
     return region_of(bx, by);
+}
+
+static const char* region_name(Game* g, int tx, int ty) {
+    if(tile_at(g, tx, ty) == T_PIER) return "NEON PIER";
+    if((tx - 3) / 8 == GATOR_BX && (ty - 3) / 8 == GATOR_BY && tx >= 3 && ty >= 3) return "GATOR KEY";
+    static const char* const names[] = {
+        "MIDTOWN", "RED RIDGE", "STUNT PARK", "DOWNTOWN", "NEON BEACH", "PALM GROVE", "THE BAYOU", "THE KEYS"};
+    return names[tile_region(tx, ty)];
 }
 
 static void gen_map(Game* g) {
@@ -420,6 +471,16 @@ static void gen_map(Game* g) {
     }
     for(int i = 0; i < 3; i++) g->map[SPRAYS[i][1]][SPRAYS[i][0]] = T_SPRAY;
     for(int i = 0; i < N_RAMPS; i++) g->map[RAMPS[i][1]][RAMPS[i][0]] = T_RAMP;
+    for(int y = PIER_Y0; y <= PIER_Y1; y++)
+        for(int x = PIER_X0; x <= PIER_X1; x++) g->map[y][x] = T_PIER;
+    // Gator Key: sandy shore, grass in the middle, a lagoon pool
+    for(int ly = 0; ly < 6; ly++)
+        for(int lx = 0; lx < 6; lx++) {
+            int x = 3 + GATOR_BX * 8 + lx, y = 3 + GATOR_BY * 8 + ly;
+            bool shore = lx == 0 || lx == 5 || ly == 0 || ly == 5;
+            bool pool = (lx == 3 || lx == 4) && (ly == 2 || ly == 3);
+            g->map[y][x] = shore ? T_SAND : (pool ? T_WATER : T_PARK);
+        }
 }
 
 // Lane rule for right-hand traffic.
@@ -485,7 +546,7 @@ static void spawn_parked_near(Game* g, uint8_t veh) {
         uint8_t dir = k & 3;
         float x = g->px + DX[dir] * d, y = g->py + DY[dir] * d;
         if(box_free(g, x, y, 3)) {
-            *n = (Npc){(int16_t)x, (int16_t)y, dir, K_PARKED, veh, 0};
+            *n = (Npc){(int16_t)x, (int16_t)y, dir, K_PARKED, veh, 0, 0};
             return;
         }
     }
@@ -603,7 +664,7 @@ static void eject(Game* g, uint8_t kind) {
                 n = &g->npc[i];
     }
     if(!n) n = free_slot(g);
-    if(n) *n = (Npc){(int16_t)g->px, (int16_t)g->py, g->car_dir, kind, g->veh, FPS * 8};
+    if(n) *n = (Npc){(int16_t)g->px, (int16_t)g->py, g->car_dir, kind, g->veh, FPS * 8, 0};
     g->in_car = false;
     g->car_speed = 0;
     g->pz = g->vz = 0;
@@ -751,18 +812,18 @@ static void manage_npcs(Game* g) {
     if(count_kind(g, K_CIV, -1) < CIV_TARGET) {
         Npc* n = free_slot(g);
         if(n && find_spot(g, 80, 200, &x, &y, &d))
-            *n = (Npc){x, y, d, K_CIV, (rnd(g) % 5 == 0) ? V_BIKE : V_CAR, 0};
+            *n = (Npc){x, y, d, K_CIV, (rnd(g) % 5 == 0) ? V_BIKE : V_CAR, 0, 0};
     }
     if(count_kind(g, K_PARKED, V_BIKE) < 2) {
         Npc* n = free_slot(g);
-        if(n && find_spot(g, 50, 160, &x, &y, &d)) *n = (Npc){x, y, d, K_PARKED, V_BIKE, 0};
+        if(n && find_spot(g, 50, 160, &x, &y, &d)) *n = (Npc){x, y, d, K_PARKED, V_BIKE, 0, 0};
     }
     int want_cops = g->wanted > MAX_COPS ? MAX_COPS : g->wanted;
     if(g->spawn_cd) g->spawn_cd--;
     if(count_kind(g, K_COP, -1) < want_cops && !g->spawn_cd) {
         Npc* n = free_slot(g);
         if(n && find_spot(g, 80, 170, &x, &y, &d)) {
-            *n = (Npc){x, y, d, K_COP, V_CAR, 0};
+            *n = (Npc){x, y, d, K_COP, V_CAR, 0, 0};
             g->spawn_cd = FPS * 2;
         }
     }
@@ -779,14 +840,15 @@ static void manage_npcs(Game* g) {
 
 // ---------------------------------------------------------------- player
 
-static void try_enter_exit(Game* g) {
+static bool try_enter_exit(Game* g) {
     if(g->in_car) {
-        if(fabsf(g->car_speed) > 1.0f || g->pz > 0) return;
+        if(fabsf(g->car_speed) > 1.0f || g->pz > 0) return true;
         eject(g, K_PARKED);
-        return;
+        return true;
     }
+    if(g->swimming || g->pz > 0) return false;
     Npc* best = NULL;
-    float bd = 14;
+    float bd = g->weapon == W_FIST ? 14 : 9; // armed: OK shoots unless right next to a ride
     for(int i = 0; i < MAX_NPC; i++) {
         Npc* n = &g->npc[i];
         if(n->kind != K_CIV && n->kind != K_PARKED && n->kind != K_COP) continue;
@@ -796,7 +858,7 @@ static void try_enter_exit(Game* g) {
             best = n;
         }
     }
-    if(!best) return;
+    if(!best) return false;
     if(best->kind == K_COP) {
         add_wanted(g, 2);
         toast(g, "Stole a police car!");
@@ -818,6 +880,7 @@ static void try_enter_exit(Game* g) {
     g->in_car = true;
     best->kind = K_NONE;
     notification_message(g->notif, &sequence_single_vibro);
+    return true;
 }
 
 static void land(Game* g) {
@@ -860,20 +923,109 @@ static void land(Game* g) {
     }
 }
 
-static void player_move(Game* g) {
-    bool kl = g->held[InputKeyLeft], kr = g->held[InputKeyRight];
-    bool ku = g->held[InputKeyUp], kd = g->held[InputKeyDown];
-    if(!g->in_car) {
-        if(kl) g->pa -= 0.075f;
-        if(kr) g->pa += 0.075f;
-        float sp = ku ? 1.0f : (kd ? -0.6f : 0.0f);
-        g->walking = sp != 0;
-        if(sp != 0) g->walk_ph += 0.3f * (sp > 0 ? 1.0f : -1.0f);
-        if(sp != 0) {
-            float mx = cosf(g->pa) * sp, my = sinf(g->pa) * sp;
-            if(box_free(g, g->px + mx, g->py, 1.5f)) g->px += mx;
-            if(box_free(g, g->px, g->py + my, 1.5f)) g->py += my;
+
+// on-foot collision: land or water, but never off the map
+static bool foot_free(Game* g, float x, float y) {
+    const float r = 1.5f;
+    float xs[2] = {x - r, x + r}, ys[2] = {y - r, y + r};
+    for(int i = 0; i < 2; i++)
+        for(int j = 0; j < 2; j++) {
+            int tx = (int)(xs[i] / TILE), ty = (int)(ys[j] / TILE);
+            if(xs[i] < TILE || ys[j] < TILE || tx >= MAP_W - 1 || ty >= MAP_H - 1) return false;
+            uint8_t t = g->map[ty][tx];
+            if(!passable(t) && t != T_WATER) return false;
         }
+    return true;
+}
+
+static inline uint8_t tile_under(Game* g, float x, float y) {
+    return tile_at(g, (int)(x / TILE), (int)(y / TILE));
+}
+
+static void foot_jump(Game* g) {
+    if(g->pz > 0 || g->swimming || g->in_car) return;
+    bool pier = tile_under(g, g->px, g->py) == T_PIER;
+    g->vz = pier ? 0.15f : 0.11f;
+    g->pz = 0.001f;
+    g->va = g->pa;
+    g->foot_v = g->walking ? (g->walk_t > 40 ? 1.6f : 1.0f) : 0.0f;
+    if(pier) g->foot_v = fmaxf(g->foot_v, 1.1f);
+    g->diving = pier;
+    g->dive_p = 0;
+    g->air_t = 0;
+}
+
+static void foot_move(Game* g, bool kl, bool kr, bool ku, bool kd) {
+    // airborne: jump arc, dive pose builds up
+    if(g->pz > 0 || g->vz > 0) {
+        float nx = g->px + cosf(g->va) * g->foot_v, ny = g->py + sinf(g->va) * g->foot_v;
+        if(foot_free(g, nx, ny)) {
+            g->px = nx;
+            g->py = ny;
+        } else {
+            g->foot_v = 0;
+        }
+        if(kl) g->pa -= 0.04f;
+        if(kr) g->pa += 0.04f;
+        g->vz -= 0.012f;
+        g->pz += g->vz;
+        g->air_t++;
+        if(g->diving) g->dive_p = fminf(g->dive_p + 0.07f, 1.5f);
+        if(g->pz <= 0) {
+            g->pz = 0;
+            g->vz = 0;
+            if(tile_under(g, g->px, g->py) == T_WATER) {
+                g->swimming = true;
+                g->splash_t = 24;
+                g->splash_x = g->px / TILE;
+                g->splash_y = g->py / TILE;
+                notification_message(g->notif, &sequence_single_vibro);
+                if(g->diving && g->air_t > 18) {
+                    g->money += 50;
+                    toast(g, "NICE DIVE! +$50");
+                }
+            }
+            g->diving = false;
+            g->dive_p = 0;
+        }
+        return;
+    }
+
+    float turn = g->swimming ? 0.05f : 0.075f;
+    if(kl) g->pa -= turn;
+    if(kr) g->pa += turn;
+    float sp = 0;
+    if(ku) sp = g->swimming ? 0.55f : (g->walk_t > 40 ? 1.6f : 1.0f);
+    if(kd) sp = g->swimming ? -0.3f : -0.6f;
+    g->walking = sp != 0;
+    g->walk_t = (sp > 0) ? (g->walk_t < 1000 ? g->walk_t + 1 : g->walk_t) : 0;
+    float phs = g->swimming ? 0.12f : (g->walk_t > 40 ? 0.42f : 0.3f);
+    if(sp != 0) g->walk_ph += phs * (sp > 0 ? 1.0f : -1.0f);
+    if(g->swimming) g->walk_ph += 0.03f; // keep treading water
+    if(sp == 0) return;
+
+    float mx = cosf(g->pa) * sp, my = sinf(g->pa) * sp;
+    float nx = g->px + mx, ny = g->py + my;
+    uint8_t cur = tile_under(g, g->px, g->py);
+    uint8_t nxt = tile_under(g, nx, ny);
+    if(!g->swimming && nxt == T_WATER && foot_free(g, nx, ny)) {
+        if(cur == T_PIER) { // walked off the pier: dive!
+            foot_jump(g);
+            return;
+        }
+        g->swimming = true; // wade in from the shore
+    }
+    if(g->swimming && nxt != T_WATER && passable(nxt) && foot_free(g, nx, ny)) g->swimming = false;
+    if(foot_free(g, nx, g->py)) g->px = nx;
+    if(foot_free(g, g->px, ny)) g->py = ny;
+}
+
+static void player_move(Game* g) {
+    bool wheel = g->wheel_open;
+    bool kl = g->held[InputKeyLeft] && !wheel, kr = g->held[InputKeyRight] && !wheel;
+    bool ku = g->held[InputKeyUp] && !wheel, kd = g->held[InputKeyDown] && !wheel;
+    if(!g->in_car) {
+        foot_move(g, kl, kr, ku, kd);
         g->pa = wrapf(g->pa);
         g->cam_a = wrapf(g->cam_a + wrapf(g->pa - g->cam_a) * 0.12f);
         g->car_dir = dir_from_angle(g->pa);
@@ -1043,7 +1195,7 @@ static void collisions(Game* g) {
                 wreck_vehicle(g);
                 return;
             }
-        } else if(n->kind == K_COP && dx < 7 && dy < 7) {
+        } else if(n->kind == K_COP && dx < 7 && dy < 7 && !g->swimming) {
             kill_player(g, true);
             return;
         }
@@ -1176,6 +1328,199 @@ static void mission_logic(Game* g) {
     }
 }
 
+
+// ---------------------------------------------------------------- gators
+
+static bool gator_free(Game* g, float x, float y) {
+    int tx = (int)floorf(x), ty = (int)floorf(y);
+    if(tx < 1 || ty < 1 || tx >= MAP_W - 1 || ty >= MAP_H - 1) return false;
+    uint8_t t = g->map[ty][tx];
+    return t == T_WATER || t == T_PARK || t == T_SAND;
+}
+
+static void gators_init(Game* g) {
+    float cx = 3 + GATOR_BX * 8 + 3.0f, cy = 3 + GATOR_BY * 8 + 3.0f;
+    static const float off[MAX_GATORS][2] = {{-1.5f, -1.5f}, {1.5f, -1.0f}, {0.0f, 1.8f}, {-4.2f, 0.5f}, {4.0f, 2.5f}};
+    for(int i = 0; i < MAX_GATORS; i++) {
+        Gator* a = &g->gators[i];
+        a->hx = cx + off[i][0];
+        a->hy = cy + off[i][1];
+        a->x = a->hx;
+        a->y = a->hy;
+        a->ang = i * 1.3f;
+        a->hp = 3;
+        a->alive = true;
+        a->timer = 20 + i * 13;
+    }
+}
+
+static void gators_update(Game* g) {
+    float ux = g->px / TILE, uy = g->py / TILE;
+    if(g->bite_cd) g->bite_cd--;
+    for(int i = 0; i < MAX_GATORS; i++) {
+        Gator* a = &g->gators[i];
+        if(!a->alive) {
+            if(a->timer) a->timer--;
+            float d = distf(a->hx, a->hy, ux, uy);
+            if(!a->timer && d > 16) {
+                a->alive = true;
+                a->hp = 3;
+                a->x = a->hx;
+                a->y = a->hy;
+            }
+            continue;
+        }
+        float dx = ux - a->x, dy = uy - a->y;
+        float d = sqrtf(dx * dx + dy * dy);
+        if(d > 40) continue; // asleep when far away
+        bool water = g->map[(int)a->y][(int)a->x] == T_WATER;
+        bool hunt = d < 6 && !g->in_car && g->state == ST_PLAY;
+        float sp;
+        if(hunt) {
+            a->ang = atan2f(dy, dx);
+            sp = water ? 0.085f : 0.06f;
+        } else {
+            if(a->timer) a->timer--;
+            if(!a->timer) {
+                a->timer = 40 + rnd(g) % 80;
+                if(distf(a->x, a->y, a->hx, a->hy) > 4)
+                    a->ang = atan2f(a->hy - a->y, a->hx - a->x);
+                else
+                    a->ang += ((int)(rnd(g) % 200) - 100) / 60.0f;
+            }
+            sp = (a->timer % 50 < 30) ? (water ? 0.03f : 0.02f) : 0.0f; // stop-and-go
+        }
+        if(sp > 0) {
+            float nx = a->x + cosf(a->ang) * sp, ny = a->y + sinf(a->ang) * sp;
+            if(gator_free(g, nx, ny)) {
+                a->x = nx;
+                a->y = ny;
+                a->ph += sp * 9;
+            } else {
+                a->ang += 1.7f;
+            }
+        }
+        // bite
+        if(hunt && d < 0.75f && g->pz < 0.3f && !g->bite_cd) {
+            g->bite_cd = 40;
+            toast(g, "GATOR BITE!");
+            notification_message(g->notif, &sequence_double_vibro);
+            hurt(g, 10);
+        }
+        // run over by a vehicle
+        if(g->in_car && d < 0.8f && fabsf(g->car_speed) > 1.4f) {
+            a->alive = false;
+            a->timer = FPS * 20;
+            toast(g, "Gator flattened!");
+        }
+    }
+}
+
+// ---------------------------------------------------------------- weapons
+
+static void kill_gator(Game* g, Gator* a) {
+    a->alive = false;
+    a->timer = FPS * 20;
+    g->money += 40;
+    toast(g, "Gator down! +$40");
+}
+
+static void attack(Game* g) {
+    if(g->fire_cd || g->in_car) return;
+    float ux = g->px / TILE, uy = g->py / TILE;
+    float fx = cosf(g->pa), fy = sinf(g->pa);
+    if(g->weapon == W_FIST || g->swimming) {
+        g->fire_cd = 12;
+        g->punch_t = 10;
+        for(int i = 0; i < MAX_GATORS; i++) {
+            Gator* a = &g->gators[i];
+            if(!a->alive) continue;
+            float rx = a->x - ux, ry = a->y - uy;
+            float along = rx * fx + ry * fy, lat = fabsf(rx * -fy + ry * fx);
+            if(along > 0 && along < 1.0f && lat < 0.6f && --a->hp <= 0) kill_gator(g, a);
+        }
+        return;
+    }
+    static const float RANGE[W_COUNT] = {1, 12, 6, 10};
+    static const float CONE[W_COUNT] = {0, 0.06f, 0.25f, 0.1f};
+    static const uint8_t DMG[W_COUNT] = {1, 1, 3, 1};
+    static const uint8_t CD[W_COUNT] = {12, 9, 26, 4};
+    uint8_t w = g->weapon;
+    g->fire_cd = CD[w];
+    g->muzzle_t = 3;
+    float range = RANGE[w];
+    // walls stop bullets
+    for(float t = 0.3f; t < range; t += 0.25f)
+        if(solid(tile_at(g, (int)floorf(ux + fx * t), (int)floorf(uy + fy * t)))) {
+            range = t;
+            break;
+        }
+    float best = range;
+    Gator* hit_g = NULL;
+    Npc* hit_n = NULL;
+    for(int i = 0; i < MAX_GATORS; i++) {
+        Gator* a = &g->gators[i];
+        if(!a->alive) continue;
+        float rx = a->x - ux, ry = a->y - uy;
+        float along = rx * fx + ry * fy, lat = fabsf(rx * -fy + ry * fx);
+        if(along > 0.2f && along < best && lat < 0.45f + CONE[w] * along) {
+            best = along;
+            hit_g = a;
+            hit_n = NULL;
+        }
+    }
+    for(int i = 0; i < MAX_NPC; i++) {
+        Npc* n = &g->npc[i];
+        if(n->kind == K_NONE || n->kind == K_WRECK) continue;
+        float rx = n->x / (float)TILE - ux, ry = n->y / (float)TILE - uy;
+        float along = rx * fx + ry * fy, lat = fabsf(rx * -fy + ry * fx);
+        if(along > 0.2f && along < best && lat < 0.55f + CONE[w] * along) {
+            best = along;
+            hit_n = n;
+            hit_g = NULL;
+        }
+    }
+    g->tr_x0 = ux + fx * 0.35f;
+    g->tr_y0 = uy + fy * 0.35f;
+    g->tr_x1 = ux + fx * best;
+    g->tr_y1 = uy + fy * best;
+    g->tr_t = 3;
+    notification_message(g->notif, &sequence_single_vibro);
+    if(hit_g) {
+        hit_g->hp -= DMG[w];
+        if(hit_g->hp <= 0) kill_gator(g, hit_g);
+    } else if(hit_n) {
+        hit_n->hits += DMG[w];
+        uint8_t need = hit_n->kind == K_COP ? 6 : (hit_n->veh == V_BIKE ? 2 : 4);
+        if(hit_n->kind == K_COP) add_wanted(g, 1);
+        if(hit_n->hits >= need) {
+            hit_n->kind = K_WRECK;
+            hit_n->timer = FPS * 8;
+            if(g->mission == MS_RAMPAGE) g->m_count++;
+            if(rnd(g) % 100 < 50) add_wanted(g, 1);
+        }
+    }
+    // gunfire near cops is a crime
+    if(g->wanted == 0)
+        for(int i = 0; i < MAX_NPC; i++)
+            if(g->npc[i].kind == K_COP && distf(g->npc[i].x, g->npc[i].y, g->px, g->py) < 100) {
+                add_wanted(g, 1);
+                break;
+            }
+}
+
+static void region_check(Game* g) {
+    int tx = (int)(g->px / TILE), ty = (int)(g->py / TILE);
+    uint8_t r = tile_region(tx, ty) + 1;
+    if(tile_at(g, tx, ty) == T_PIER) r = 100;
+    if((tx - 3) / 8 == GATOR_BX && (ty - 3) / 8 == GATOR_BY) r = 101;
+    if(r != g->region) {
+        bool first = g->region == 0;
+        g->region = r;
+        if(!first && g->msg_t == 0) toast(g, region_name(g, tx, ty));
+    }
+}
+
 static void respawn_player(Game* g) {
     g->px = tile_c(28);
     g->py = tile_c(25);
@@ -1189,6 +1534,8 @@ static void respawn_player(Game* g) {
     g->cool = 0;
     g->pz = g->vz = 0;
     g->pitch = 0;
+    g->swimming = g->diving = false;
+    g->wheel_open = false;
     for(int i = 0; i < MAX_NPC; i++)
         if(g->npc[i].kind == K_COP) g->npc[i].kind = K_NONE;
 }
@@ -1201,6 +1548,8 @@ static void game_reset(Game* g) {
     g->m_story = false;
     g->chapter = 0;
     g->msg_t = 0;
+    g->weapon = W_PISTOL;
+    gators_init(g);
     respawn_player(g);
     new_marker(g);
     spawn_parked_near(g, V_CAR);
@@ -1228,12 +1577,21 @@ static void game_tick(Game* g) {
         return;
     }
     if(g->state != ST_PLAY) return;
+    if(g->wheel_open && (g->tick & 1)) return; // slow motion while choosing a weapon
+    if(g->fire_cd) g->fire_cd--;
+    if(g->muzzle_t) g->muzzle_t--;
+    if(g->punch_t) g->punch_t--;
+    if(g->tr_t) g->tr_t--;
+    if(g->splash_t) g->splash_t--;
+    if(g->tick % 15 == 0) region_check(g);
 
     player_move(g);
     if(g->state != ST_PLAY) return;
     for(int i = 0; i < MAX_NPC; i++)
         if(g->npc[i].kind != K_NONE) npc_update(g, &g->npc[i]);
     collisions(g);
+    if(g->state != ST_PLAY) return;
+    gators_update(g);
     if(g->state != ST_PLAY) return;
     police_logic(g);
     if(g->state != ST_PLAY) return;
@@ -1320,6 +1678,8 @@ enum {
     SP_LENA,
     SP_SABLE,
     SP_TREE,
+    SP_POST,
+    SP_SPLASH,
     SP_PCAR, // the player's own vehicle, seen from outside in cutscenes
     SP_PBIKE_RIDDEN,
 };
@@ -1471,6 +1831,13 @@ static bool floor_px(Game* g, float wx, float wy, bool detail) {
     uint8_t t = tile_at(g, tx, ty);
     switch(t) {
     case T_SPRAY: return (((int)(u * 4)) + ((int)(v * 4))) & 1;
+    case T_PIER: {
+        if((v < 0.07f && tile_at(g, tx, ty - 1) == T_WATER) || (v > 0.93f && tile_at(g, tx, ty + 1) == T_WATER) ||
+           (u > 0.93f && tile_at(g, tx + 1, ty) == T_WATER))
+            return true;
+        float pl = u * 5;
+        return (pl - floorf(pl)) < 0.14f || (detail && (hash2((int)(wx * 10), (int)(wy * 3)) % 9) == 0);
+    }
     case T_RAMP: {
         float s = (u + v) * 3;
         return (s - floorf(s)) < 0.5f;
@@ -1758,6 +2125,12 @@ static void render_sprites(Game* g, const Cam* c, bool cut) {
     }
     for(int i = 0; i < 3; i++)
         add_spr(spr, &n, SPRAYS[i][0] + 0.5f, SPRAYS[i][1] + 0.5f, SP_BSPRAY, 0, 0);
+    if(fabsf(PIER_X0 - c->cx) < 18 && fabsf(PIER_Y0 - c->cy) < 18)
+        for(int x = PIER_X0; x <= PIER_X1 + 1; x++) {
+            add_spr(spr, &n, x + 0.02f, PIER_Y0 + 0.06f, SP_POST, 0, 0);
+            add_spr(spr, &n, x + 0.02f, PIER_Y1 + 0.94f, SP_POST, 0, 0);
+        }
+    if(g->splash_t) add_spr(spr, &n, g->splash_x, g->splash_y, SP_SPLASH, 0, 0);
     for(int i = 0; i < MAX_NPC; i++) {
         Npc* k = &g->npc[i];
         if(k->kind == K_NONE) continue;
@@ -1844,6 +2217,11 @@ static void render_sprites(Game* g, const Cam* c, bool cut) {
         case SP_WRECK: b = &WRECK; break;
         case SP_PALM: b = &PALM; unit = 0.13f; break;
         case SP_TREE: b = &TREE; unit = 0.11f; break;
+        case SP_POST: b = &POST; unit = 0.05f; break;
+        case SP_SPLASH:
+            b = (g->splash_t / 4) & 1 ? &SPLASH : &SPLASH2;
+            unit = 0.05f + (24 - g->splash_t) * 0.003f;
+            break;
         case SP_RAMP: b = &RAMP; unit = 0.055f; break;
         case SP_CASH:
             b = &CASH;
@@ -1978,9 +2356,18 @@ typedef struct {
     float fx, fy, rx, ry;
     int nf;
     float sc;
+    float pitch; // whole body lean (+ = forward), pivot at hip height
+    bool clip;   // hide what is under the water line
 } MCtx;
 
 static void m_world(const MCtx* m, float X, float Y, float Z, float* ox, float* oy, float* oz) {
+    if(m->pitch != 0) {
+        float c = cosf(m->pitch), s = sinf(m->pitch);
+        float y = Y * c + (Z - 0.5f) * s;
+        float z = 0.5f + (Z - 0.5f) * c - Y * s;
+        Y = y;
+        Z = z;
+    }
     X *= m->sc;
     Y *= m->sc;
     Z *= m->sc;
@@ -2009,6 +2396,13 @@ static void emit_poly(Game* g, MCtx* m, float P[][3], int n, float nx, float ny,
     cx /= n;
     cy /= n;
     cz /= n;
+    if(m->clip && cz < -0.01f) return; // under water
+    if(m->pitch != 0) {
+        float c = cosf(m->pitch), s = sinf(m->pitch);
+        float y = ny * c + nz * s;
+        nz = nz * c - ny * s;
+        ny = y;
+    }
     float wnx = m->rx * nx + m->fx * ny, wny = m->ry * nx + m->fy * ny, wnz = nz;
     float vx = cx - c->cx, vy = cy - c->cy, vz = cz - c->camH;
     if(wnx * vx + wny * vy + wnz * vz >= 0) return; // facing away
@@ -2108,15 +2502,45 @@ static const Look LOOK_LENA = {0.93f, 0.7f, 0.12f, 1.0f, 0.03f, 0.85f, 0.14f, 0.
 // Sable: black suit, white shirt and tie, wide-brim hat, shades
 static const Look LOOK_SABLE = {1.05f, 0.08f, 0.08f, 1.0f, 0.03f, 0.03f, 0.19f, 0.15f, 0.14f, HAIR_HAT, true, false, true, true, false, true};
 
-static void build_person(Game* g, MCtx* m, float ph, bool moving, const Look* L) {
+typedef struct {
+    float ph;      // gait phase
+    float run;     // 0 walk .. 1 run
+    bool moving;
+    float tuck;    // jump: knees up
+    bool dive;     // arms over the head, body tilting forward
+    bool swim;     // front crawl
+    uint8_t weapon;
+    float punch;   // 0..1 right jab
+    float recoil;  // gun kick
+} Pose;
+
+static const Pose POSE_IDLE = {0, 0, false, 0, false, false, W_FIST, 0, 0};
+
+static void build_person(Game* g, MCtx* m, const Pose* P, const Look* L) {
+    bool moving = P->moving;
+    float ph = P->ph;
     float sw = moving ? sinf(ph) : 0;
-    float breathe = moving ? 0 : 0.004f * sinf(g->tick * 0.15f);
+    float breathe = (moving || P->swim) ? 0 : 0.004f * sinf(g->tick * 0.15f);
     float d[3], k[3], a[3], t[3];
+    float leg_amp = 0.5f + 0.35f * P->run, knee_amp = 0.9f + 0.5f * P->run;
+    float arm_amp = 0.45f + 0.4f * P->run, elbow = 0.35f + 0.9f * P->run;
     // legs with knees
     for(int side = -1; side <= 1; side += 2) {
         float s = side < 0 ? sw : -sw;
-        float th = 0.5f * s;
-        float bend = moving ? fmaxf(0, -s) * 0.9f : 0.05f;
+        float th = leg_amp * s;
+        float bend = moving ? fmaxf(0, -s) * knee_amp : 0.05f;
+        if(P->tuck > 0) {
+            th = 0.8f * P->tuck + (side < 0 ? 0.15f : -0.1f);
+            bend = 1.6f * P->tuck;
+        }
+        if(P->dive) {
+            th = -0.1f;
+            bend = 0.05f;
+        }
+        if(P->swim) {
+            th = 0.3f * sinf(ph * 2 + (side < 0 ? 0 : PI_F));
+            bend = 0.25f;
+        }
         float hip[3] = {side * 0.06f, 0, 0.47f};
         limb_dir(th, d);
         add3(k, hip, d, 0.23f);
@@ -2124,7 +2548,7 @@ static void build_person(Game* g, MCtx* m, float ph, bool moving, const Look* L)
         limb_dir(th - bend, d);
         add3(a, k, d, 0.22f);
         seg(g, m, k, a, 0.045f, 0.048f, 0.036f, 0.04f, 6, L->pants, false);
-        float toe[3] = {a[0], a[1] + 0.1f, a[2] - 0.005f};
+        float toe[3] = {a[0], a[1] + 0.1f * cosf(th - bend), a[2] + 0.1f * sinf(th - bend) - 0.005f};
         float heel[3] = {a[0], a[1] - 0.03f, a[2] - 0.005f};
         seg(g, m, heel, toe, 0.042f, 0.03f, 0.04f, 0.025f, 4, L->shoes, true);
     }
@@ -2154,18 +2578,49 @@ static void build_person(Game* g, MCtx* m, float ph, bool moving, const Look* L)
         }
     }
     // arms with elbows
+    bool armed = P->weapon != W_FIST && !P->swim && !P->dive;
+    bool two_hand = P->weapon == W_SHOTGUN || P->weapon == W_SMG;
     for(int side = -1; side <= 1; side += 2) {
         float s = side < 0 ? -sw : sw;
-        float th = 0.45f * s;
+        float th = arm_amp * s, el = elbow;
+        bool gun_arm = armed && (side > 0 || two_hand);
+        if(gun_arm) { // aim straight ahead, kick on fire
+            th = PI_F / 2 - 0.08f - (side < 0 ? 0.3f : 0) + P->recoil;
+            el = side < 0 ? 0.5f : 0.0f;
+        } else if(side > 0 && P->punch > 0) {
+            th = PI_F / 2 * P->punch;
+            el = 0.9f * (1 - P->punch);
+        }
+        if(P->tuck > 0 && !gun_arm) {
+            th = 2.3f * P->tuck;
+            el = 0.4f;
+        }
+        if(P->dive) {
+            th = PI_F - 0.15f;
+            el = 0;
+        }
+        if(P->swim) {
+            th = ph + (side < 0 ? 0 : PI_F);
+            el = 0.25f;
+        }
         float sh[3] = {side * (L->sh_w + 0.01f), 0, 0.73f + breathe};
         limb_dir(th, d);
         add3(k, sh, d, 0.2f);
         seg(g, m, sh, k, 0.048f, 0.05f, 0.04f, 0.042f, 6, L->top, true);
-        limb_dir(th + 0.35f, d);
+        limb_dir(th + el, d);
         add3(a, k, d, 0.19f);
         seg(g, m, k, a, 0.04f, 0.042f, 0.032f, 0.034f, 6, L->top, false);
         add3(t, a, d, 0.06f);
         seg(g, m, a, t, 0.03f, 0.028f, 0.025f, 0.022f, 4, L->skin, true);
+        if(gun_arm && side > 0) { // the gun itself
+            float len = P->weapon == W_PISTOL ? 0.1f : (P->weapon == W_SHOTGUN ? 0.34f : 0.22f);
+            float g0[3] = {t[0], t[1] - 0.02f, t[2] + 0.02f};
+            float g1[3];
+            add3(g1, g0, d, len);
+            seg(g, m, g0, g1, 0.018f, 0.026f, 0.014f, 0.018f, 4, 0.0f, true);
+            float gr1[3] = {t[0], t[1] - 0.01f, t[2] - 0.05f};
+            seg(g, m, gr1, g0, 0.014f, 0.014f, 0.014f, 0.014f, 4, 0.0f, false); // grip
+        }
     }
     // neck, jaw, head
     float n0[3] = {0, 0, 0.74f}, n1[3] = {0, 0, 0.79f};
@@ -2261,6 +2716,8 @@ static inline bool mask_at(Game* g, int x, int y) {
 }
 
 // draw Kai standing at world (wx,wy) facing ang
+static void draw_faces(Game* g, int nf);
+
 static void render_person(
     Game* g,
     const Cam* c,
@@ -2268,11 +2725,16 @@ static void render_person(
     float wy,
     float wz,
     float ang,
-    float walk,
+    const Pose* P,
+    float pitch,
     const Look* L) {
-    MCtx m = {c, wx, wy, wz, cosf(ang), sinf(ang), -sinf(ang), cosf(ang), 0, L->sc};
-    build_person(g, &m, walk, walk != 0, L);
-    int nf = m.nf;
+    MCtx m = {c, wx, wy, wz, cosf(ang), sinf(ang), -sinf(ang), cosf(ang), 0, L->sc, pitch, P->swim};
+    build_person(g, &m, P, L);
+    draw_faces(g, m.nf);
+}
+
+// depth sort, silhouette outline, shaded fill
+static void draw_faces(Game* g, int nf) {
     for(int i = 1; i < nf; i++) {
         Face k = g->faces[i];
         int j = i - 1;
@@ -2304,14 +2766,99 @@ static void render_person(
     for(int i = 0; i < nf; i++) fill_poly(g, &g->faces[i], false, NULL);
 }
 
+
+static void build_gator(Game* g, MCtx* m, float ph) {
+    const float SKIN = 0.32f, BELLY = 0.55f;
+    float sway = 0.07f * sinf(ph * 0.7f);
+    float b0[3] = {0, -0.22f, 0.07f}, b1[3] = {0, 0.2f, 0.07f};
+    seg(g, m, b0, b1, 0.11f, 0.06f, 0.1f, 0.055f, 6, SKIN, true);
+    float r0[3] = {0, -0.2f, 0.125f}, r1[3] = {0, 0.17f, 0.125f};
+    seg(g, m, r0, r1, 0.03f, 0.012f, 0.03f, 0.012f, 4, 0.12f, false); // back ridge
+    float h0[3] = {0, 0.2f, 0.065f}, h1[3] = {0, 0.47f, 0.045f};
+    seg(g, m, h0, h1, 0.075f, 0.045f, 0.03f, 0.022f, 6, SKIN, true);
+    float jw0[3] = {0, 0.22f, 0.035f}, jw1[3] = {0, 0.45f, 0.03f};
+    seg(g, m, jw0, jw1, 0.06f, 0.015f, 0.025f, 0.01f, 4, BELLY, false); // pale jaw
+    for(int s = -1; s <= 1; s += 2) {
+        float e0[3] = {s * 0.04f, 0.25f, 0.1f}, e1[3] = {s * 0.04f, 0.28f, 0.12f};
+        seg(g, m, e0, e1, 0.016f, 0.012f, 0.012f, 0.008f, 4, 1.0f, true);
+    }
+    float t0[3] = {0, -0.22f, 0.07f}, t1[3] = {sway, -0.48f, 0.06f}, t2[3] = {-sway * 1.6f, -0.74f, 0.045f};
+    seg(g, m, t0, t1, 0.075f, 0.05f, 0.05f, 0.035f, 6, SKIN, false);
+    seg(g, m, t1, t2, 0.05f, 0.035f, 0.012f, 0.012f, 4, SKIN, true);
+    for(int sx = -1; sx <= 1; sx += 2)
+        for(int sy = -1; sy <= 1; sy += 2) {
+            float step = 0.04f * sinf(ph + (sx * sy > 0 ? 0 : PI_F));
+            float l0[3] = {sx * 0.09f, sy * 0.12f + 0.02f, 0.06f};
+            float l1[3] = {sx * 0.15f, sy * 0.13f + 0.02f + step, 0.0f};
+            seg(g, m, l0, l1, 0.025f, 0.025f, 0.02f, 0.02f, 4, SKIN, true);
+        }
+}
+
+static void render_gator(Game* g, const Cam* c, const Gator* a) {
+    bool water = tile_at(g, (int)a->x, (int)a->y) == T_WATER;
+    MCtx m = {c, a->x, a->y, water ? -0.05f : 0.0f, cosf(a->ang), sinf(a->ang), -sinf(a->ang), cosf(a->ang), 0, 1.0f, 0, water};
+    build_gator(g, &m, a->ph);
+    draw_faces(g, m.nf);
+}
+
+static void render_gators(Game* g, const Cam* c) {
+    // the three nearest visible gators
+    int idx[MAX_GATORS], n = 0;
+    float dep[MAX_GATORS];
+    for(int i = 0; i < MAX_GATORS; i++) {
+        const Gator* a = &g->gators[i];
+        if(!a->alive) continue;
+        float d = (a->x - c->cx) * c->dx + (a->y - c->cy) * c->dy;
+        if(d < 0.5f || d > 14) continue;
+        idx[n] = i;
+        dep[n++] = d;
+    }
+    for(int i = 0; i < n; i++)
+        for(int j = i + 1; j < n; j++)
+            if(dep[j] > dep[i]) {
+                float t = dep[i];
+                dep[i] = dep[j];
+                dep[j] = t;
+                int u = idx[i];
+                idx[i] = idx[j];
+                idx[j] = u;
+            }
+    for(int i = n > 3 ? n - 3 : 0; i < n; i++) render_gator(g, c, &g->gators[idx[i]]);
+}
+
 static void render_play(Game* g) {
     Cam c;
-    bool air = g->pz > 0;
+    bool air = g->pz > 0 && g->in_car;
     float ang = air ? g->va : (g->in_car ? g->pa : g->cam_a);
     float back = g->in_car ? (g->veh == V_BIKE ? 1.8f : 2.0f) : 2.2f;
-    float camH = (g->in_car ? 0.75f : 0.72f) + g->pz;
+    float camH;
+    if(g->in_car)
+        camH = 0.75f + g->pz;
+    else if(g->swimming)
+        camH = 0.5f;
+    else
+        camH = 0.72f + g->pz * 0.6f;
     make_cam(g, &c, g->px / TILE, g->py / TILE, ang, back, camH);
     render_scene(g, &c, false);
+    render_gators(g, &c);
+    // bullet tracer
+    if(g->tr_t) {
+        float v0x = g->tr_x0 - c.cx, v0y = g->tr_y0 - c.cy, v1x = g->tr_x1 - c.cx, v1y = g->tr_y1 - c.cy;
+        float d0 = v0x * c.dx + v0y * c.dy, d1 = v1x * c.dx + v1y * c.dy;
+        if(d0 > 0.2f && d1 > 0.2f) {
+            float sx0 = 64 + FOCAL * (v0x * -c.dy + v0y * c.dx) / d0, sy0 = HORIZON - FOCAL * (0.62f - c.camH) / d0;
+            float sx1 = 64 + FOCAL * (v1x * -c.dy + v1y * c.dx) / d1, sy1 = HORIZON - FOCAL * (0.5f - c.camH) / d1;
+            for(int i = 0; i <= 24; i++) {
+                if((i + g->tr_t) % 3 == 0) continue;
+                float t = i / 24.0f;
+                fbp(g, (int)(sx0 + (sx1 - sx0) * t), (int)(sy0 + (sy1 - sy0) * t), true);
+            }
+            for(int r = -2; r <= 2; r++) { // impact spark
+                fbp(g, (int)sx1 + r, (int)sy1, true);
+                fbp(g, (int)sx1, (int)sy1 + r, true);
+            }
+        }
+    }
 
     if(!(g->hurt_flash & 2)) {
         int lift = air ? (int)fminf(g->pz * 4, 6) : 0;
@@ -2340,7 +2887,44 @@ static void render_play(Game* g) {
             if(bike && b == &BIKE_SIDE) s = 1;
             blit_fixed(g, b, 64 + lean, 63 - lift, s, rot, flip);
         } else {
-            render_person(g, &c, g->px / TILE, g->py / TILE, 0, g->pa, g->walking ? g->walk_ph : 0, &LOOK_KAI);
+            Pose P = POSE_IDLE;
+            P.moving = g->walking && g->pz == 0;
+            P.ph = g->walk_ph;
+            P.run = g->walk_t > 40 ? 1.0f : 0.0f;
+            P.swim = g->swimming;
+            if(g->swimming) P.ph = g->walk_ph;
+            P.dive = g->diving && g->pz > 0;
+            if(g->pz > 0 && !g->diving) P.tuck = fminf(1.0f, g->air_t / 6.0f);
+            P.weapon = g->weapon;
+            P.punch = g->punch_t ? sinf((10 - g->punch_t) / 10.0f * PI_F) : 0;
+            P.recoil = g->muzzle_t ? -0.25f : 0;
+            float pitch = 0, wz = g->pz;
+            if(g->swimming) {
+                pitch = 1.45f;
+                wz = -0.5f + 0.02f * sinf(g->tick * 0.2f);
+            } else if(P.dive) {
+                pitch = g->dive_p;
+            } else if(P.moving && P.run > 0) {
+                pitch = 0.16f;
+            }
+            float bob = P.moving ? 0.012f * fabsf(sinf(g->walk_ph)) : 0;
+            render_person(g, &c, g->px / TILE, g->py / TILE, wz + bob, g->pa, &P, pitch, &LOOK_KAI);
+            // muzzle flash
+            if(g->muzzle_t && g->weapon != W_FIST) {
+                float fx = cosf(g->pa), fy = sinf(g->pa);
+                float mx = g->px / TILE + fx * 0.5f - fy * 0.17f, my = g->py / TILE + fy * 0.5f + fx * 0.17f;
+                float vx = mx - c.cx, vy = my - c.cy, dep = vx * c.dx + vy * c.dy;
+                if(dep > 0.2f) {
+                    int sx = 64 + (int)(FOCAL * (vx * -c.dy + vy * c.dx) / dep);
+                    int sy = HORIZON - (int)(FOCAL * (0.66f - c.camH) / dep);
+                    for(int r = -3; r <= 3; r++) {
+                        fbp(g, sx + r, sy, false);
+                        fbp(g, sx, sy + r, false);
+                        fbp(g, sx + r, sy + r, (r & 1));
+                        fbp(g, sx + r, sy - r, (r & 1));
+                    }
+                }
+            }
         }
     }
     // Lena waits for Kai next to the story marker
@@ -2349,7 +2933,7 @@ static void render_play(Game* g) {
         lena_spot(g, sx, sy, &lx, &ly);
         float d = (lx - c.cx) * c.dx + (ly - c.cy) * c.dy;
         if(d > 0.4f && d < 14)
-            render_person(g, &c, lx, ly, 0, atan2f(g->py / TILE - ly, g->px / TILE - lx), 0, &LOOK_LENA);
+            render_person(g, &c, lx, ly, 0, atan2f(g->py / TILE - ly, g->px / TILE - lx), &POSE_IDLE, 0, &LOOK_LENA);
     }
     render_radar(g, &c);
 }
@@ -2405,7 +2989,7 @@ static void render_cut(Game* g) {
             }
     for(int i = 0; i < 3; i++) {
         const Actor* a = &cast[order[i]];
-        if(a->on && dep[order[i]] > 0.3f) render_person(g, &c, a->x, a->y, 0, a->ang, 0, a->look);
+        if(a->on && dep[order[i]] > 0.3f) render_person(g, &c, a->x, a->y, 0, a->ang, &POSE_IDLE, 0, a->look);
     }
     for(int y = 0; y < 5; y++)
         for(int x = 0; x < SCR_W; x++) fbp(g, x, y, true);
@@ -2416,7 +3000,7 @@ static void render_title(Game* g) {
     // orbit around Kai so the 3D model shows from every side
     make_cam(g, &c, g->px / TILE, g->py / TILE, g->pa, 2.6f, 0.9f);
     render_scene(g, &c, false);
-    render_person(g, &c, g->px / TILE, g->py / TILE, 0, 0.3f, 0, &LOOK_KAI);
+    render_person(g, &c, g->px / TILE, g->py / TILE, 0, 0.3f, &POSE_IDLE, 0, &LOOK_KAI);
 }
 
 // whole-city map, 1 pixel per tile
@@ -2527,7 +3111,15 @@ static void draw_hud(Canvas* cv, Game* g) {
         canvas_set_color(cv, ColorBlack);
         canvas_draw_str(cv, 1, 8, b);
     }
-    if(g->pz > 0 && g->air_t > 10) {
+    if(g->weapon != W_FIST && !g->in_car) {
+        const Bmp* ic = g->weapon == W_PISTOL ? &I_PISTOL : (g->weapon == W_SHOTGUN ? &I_SHOTGUN : &I_SMG);
+        int y0 = g->mission != MS_NONE ? 11 : 1;
+        canvas_set_color(cv, ColorWhite);
+        box(cv, 0, y0 - 1, ic->w + 2, ic->h + 2);
+        canvas_set_color(cv, ColorBlack);
+        canvas_bmp(cv, ic, 1, y0);
+    }
+    if(g->in_car && g->pz > 0 && g->air_t > 10) {
         snprintf(b, sizeof(b), "AIR %ld.%lds", (long)(g->air_t / FPS), (long)((g->air_t % FPS) / 3));
         int tw = canvas_string_width(cv, b);
         canvas_set_color(cv, ColorWhite);
@@ -2629,6 +3221,29 @@ static void draw_map_ui(Canvas* c, Game* g) {
     canvas_draw_str(c, 98, 62, "OK:x");
 }
 
+static void draw_wheel(Canvas* c, Game* g) {
+    canvas_set_color(c, ColorWhite);
+    canvas_draw_disc(c, 64, 35, 27);
+    canvas_set_color(c, ColorBlack);
+    canvas_draw_circle(c, 64, 35, 27);
+    canvas_draw_circle(c, 64, 35, 25);
+    static const int8_t pos[W_COUNT][2] = {{64, 55}, {64, 15}, {86, 35}, {42, 35}}; // fist down, pistol up, shotgun right, smg left
+    const Bmp* icons[W_COUNT] = {&I_FIST, &I_PISTOL, &I_SHOTGUN, &I_SMG};
+    for(int i = 0; i < W_COUNT; i++) {
+        const Bmp* b = icons[i];
+        int x = pos[i][0] - b->w / 2, y = pos[i][1] - b->h / 2;
+        if(i == g->wheel_sel) {
+            box(c, x - 2, y - 2, b->w + 4, b->h + 4);
+            canvas_set_color(c, ColorWhite);
+            box(c, x - 1, y - 1, b->w + 2, b->h + 2);
+            canvas_set_color(c, ColorBlack);
+        }
+        canvas_bmp(c, b, x, y);
+    }
+    canvas_set_font(c, FontSecondary);
+    canvas_draw_str_aligned(c, 64, 36, AlignCenter, AlignCenter, WEAPON_NAME[g->wheel_sel]);
+}
+
 static void draw_pause(Canvas* c) {
     canvas_set_color(c, ColorWhite);
     box(c, 6, 8, 116, 54);
@@ -2637,12 +3252,11 @@ static void draw_pause(Canvas* c) {
     canvas_set_font(c, FontPrimary);
     canvas_draw_str_aligned(c, 64, 15, AlignCenter, AlignCenter, "PAUSED");
     canvas_set_font(c, FontSecondary);
-    canvas_draw_str(c, 10, 29, "Up/Dn gas  L/R steer");
-    canvas_draw_str(c, 10, 38, "OK car/bike  hold: map");
-    canvas_draw_str(c, 10, 47, "In air: L/R spin");
-    canvas_draw_str(c, 10, 56, "  bike U/D flip");
-    canvas_draw_str(c, 82, 47, "OK=go");
-    canvas_draw_str(c, 82, 56, "Bk=quit");
+    canvas_draw_str(c, 9, 26, "OK: car / shoot / punch");
+    canvas_draw_str(c, 9, 34, "Back: jump  hold: guns");
+    canvas_draw_str(c, 9, 42, "hold OK: map>Back:menu");
+    canvas_draw_str(c, 9, 50, "Air: L/R spin, U/D flip");
+    canvas_draw_str(c, 9, 59, "OK = play   Back = quit");
 }
 
 static void draw_dead(Canvas* c, Game* g) {
@@ -2679,6 +3293,7 @@ static void draw_cb(Canvas* c, void* ctx) {
         render_play(g);
         canvas_draw_xbm(c, 0, 0, SCR_W, SCR_H, g->fb);
         draw_hud(c, g);
+        if(g->wheel_open) draw_wheel(c, g);
         if(g->state == ST_PAUSE) draw_pause(c);
         if(g->state == ST_DEAD) draw_dead(c, g);
         break;
@@ -2721,6 +3336,32 @@ static void handle_key(Game* g, InputEvent* in) {
         g->state = ST_MAP;
         return;
     }
+    // hold Back: weapon wheel; arrows pick, release Back to equip
+    if(in->type == InputTypeLong && in->key == InputKeyBack && g->state == ST_PLAY && !g->in_car) {
+        g->wheel_open = true;
+        g->wheel_sel = g->weapon;
+        return;
+    }
+    if(g->wheel_open) {
+        if(in->type == InputTypePress) {
+            if(in->key == InputKeyUp) g->wheel_sel = W_PISTOL;
+            if(in->key == InputKeyRight) g->wheel_sel = W_SHOTGUN;
+            if(in->key == InputKeyDown) g->wheel_sel = W_FIST;
+            if(in->key == InputKeyLeft) g->wheel_sel = W_SMG;
+        }
+        if(in->key == InputKeyBack && in->type == InputTypeRelease) {
+            g->wheel_open = false;
+            g->weapon = g->wheel_sel;
+            toast(g, WEAPON_NAME[g->weapon]);
+        }
+        return;
+    }
+    // SMG keeps firing while OK is held
+    if(in->type == InputTypeRepeat && in->key == InputKeyOk && g->state == ST_PLAY && g->weapon == W_SMG &&
+       !g->in_car) {
+        attack(g);
+        return;
+    }
     if(in->type != InputTypeShort) return;
     switch(g->state) {
     case ST_TITLE:
@@ -2731,10 +3372,14 @@ static void handle_key(Game* g, InputEvent* in) {
         }
         break;
     case ST_PLAY:
-        if(in->key == InputKeyOk)
-            try_enter_exit(g);
-        else if(in->key == InputKeyBack)
-            g->state = ST_PAUSE;
+        if(in->key == InputKeyOk) {
+            if(!try_enter_exit(g)) attack(g);
+        } else if(in->key == InputKeyBack) {
+            if(g->in_car || g->swimming)
+                g->state = ST_PAUSE;
+            else
+                foot_jump(g);
+        }
         break;
     case ST_PAUSE:
         if(in->key == InputKeyOk)
@@ -2743,7 +3388,10 @@ static void handle_key(Game* g, InputEvent* in) {
             g->want_exit = true;
         break;
     case ST_MAP:
-        if(in->key == InputKeyOk || in->key == InputKeyBack) g->state = ST_PLAY;
+        if(in->key == InputKeyOk)
+            g->state = ST_PLAY;
+        else if(in->key == InputKeyBack)
+            g->state = ST_PAUSE;
         break;
     case ST_CUT:
         if(in->key == InputKeyOk)
