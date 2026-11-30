@@ -191,6 +191,24 @@ static const char* const PALM_R[] = {
 };
 static const Bmp PALM = {15, 17, PALM_R};
 
+static const char* const TREE_R[] = {
+    "     #####    ",
+    "   ##:::::##  ",
+    "  #::::.::::# ",
+    " #::.:::::.::#",
+    "#:::::::.::::#",
+    "#::.::::::::.#",
+    " #:::::.::::# ",
+    "  ##:::::::## ",
+    "    ##:#:##   ",
+    "      #.#     ",
+    "      #:#     ",
+    "      #.#     ",
+    "      #:#     ",
+    "     #:::#    ",
+};
+static const Bmp TREE = {14, 14, TREE_R};
+
 static const char* const CASH_R[] = {
     "#######",
     "#.###.#",

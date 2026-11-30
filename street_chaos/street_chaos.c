@@ -19,9 +19,9 @@ typedef struct {
 #include "street_chaos_art.h"
 
 #define TILE      8
-#define MAP_W     64
-#define MAP_H     64
-#define CITY_MAX  58 // last road column/row, beyond is sea
+#define MAP_W     96
+#define MAP_H     96
+#define CITY_MAX  90 // last road column/row, beyond is sea
 #define HILLS_MAX 16 // tiles <= this on both axes are the mountain district
 #define SCR_W     128
 #define SCR_H     64
@@ -37,7 +37,8 @@ typedef struct {
 #endif
 #define PI_F ((float)M_PI)
 
-enum { T_ROAD, T_BUILD, T_PARK, T_WATER, T_SPRAY, T_ROCK, T_DIRT, T_RAMP };
+enum { T_ROAD, T_BUILD, T_PARK, T_WATER, T_SPRAY, T_ROCK, T_DIRT, T_RAMP, T_SAND };
+enum { R_CITY, R_HILLS, R_STUNT, R_DOWNTOWN, R_BEACH, R_SUBURB, R_SWAMP, R_KEYS };
 enum { K_NONE, K_CIV, K_PARKED, K_COP, K_WRECK };
 enum { V_CAR, V_BIKE };
 enum { ST_TITLE, ST_PLAY, ST_PAUSE, ST_DEAD, ST_CUT, ST_MAP };
@@ -80,7 +81,7 @@ static const Line L_INTRO[] = {
 static const Line L_C1A[] = {
     {WHO_NONE, "CHAPTER 1", "Wheels"},
     {WHO_LENA, "First job: grab any", "car on the street."},
-    {WHO_LENA, "Drive it to the X", "at the docks. Fast."},
+    {WHO_LENA, "Drive it to the X", "on the beach. Fast."},
     {WHO_KAI, "Easy money.", ""},
 };
 static const Line L_C1B[] = {
@@ -143,8 +144,8 @@ typedef struct {
 } Chapter;
 
 static const Chapter CHAPTERS[] = {
-    {SCENE(L_C1A), SCENE(L_C1B), 36, 25, MS_DELIVER, 52, 57, 100, 500, "Steal a car, go to X"},
-    {SCENE(L_C2A), SCENE(L_C2B), 44, 57, MS_ESCAPE, 0, 0, 90, 800, "Lose the cops!"},
+    {SCENE(L_C1A), SCENE(L_C1B), 36, 25, MS_DELIVER, 76, 57, 110, 500, "Steal a car, go to X"},
+    {SCENE(L_C2A), SCENE(L_C2B), 84, 57, MS_ESCAPE, 0, 0, 90, 800, "Lose the cops!"},
     {SCENE(L_C3A), SCENE(L_C3B), 20, 9, MS_BIKE, 5, 1, 80, 600, "Bike to lookout X"},
     {SCENE(L_C4A), SCENE(L_C4B), 30, 1, MS_STUNT, 0, 0, 120, 1000, "Fly 1.4s off a ramp"},
     {SCENE(L_C5A), SCENE(L_C5B), 36, 9, MS_RAMPAGE, 0, 0, 60, 2000, "Wreck 4 cars!"},
@@ -315,7 +316,7 @@ static inline uint8_t tile_at(Game* g, int tx, int ty) {
 }
 
 static inline bool passable(uint8_t t) {
-    return t == T_ROAD || t == T_PARK || t == T_SPRAY || t == T_DIRT || t == T_RAMP;
+    return t == T_ROAD || t == T_PARK || t == T_SPRAY || t == T_DIRT || t == T_RAMP || t == T_SAND;
 }
 
 static inline bool drivable(uint8_t t) {
@@ -346,6 +347,23 @@ static inline float tile_c(int t) {
 
 // ---------------------------------------------------------------- map
 
+static uint8_t region_of(int bx, int by) {
+    if(bx <= 1 && by <= 1) return R_HILLS;
+    if(bx == 3 && by == 0) return R_STUNT;
+    if(bx >= 9) return R_BEACH;
+    if(by >= 8) return bx <= 4 ? R_SWAMP : R_KEYS;
+    if(by >= 6 && bx <= 5) return R_SUBURB;
+    if(bx >= 3 && bx <= 6 && by >= 2 && by <= 5) return R_DOWNTOWN;
+    return R_CITY;
+}
+
+static uint8_t tile_region(int tx, int ty) {
+    int bx = (tx - 3) / 8, by = (ty - 3) / 8;
+    if(bx < 0) bx = 0;
+    if(by < 0) by = 0;
+    return region_of(bx, by);
+}
+
 static void gen_map(Game* g) {
     for(int y = 0; y < MAP_H; y++) {
         for(int x = 0; x < MAP_W; x++) {
@@ -355,24 +373,47 @@ static void gen_map(Game* g) {
                 t = T_WATER;
             } else if(is_road_tile(x, y)) {
                 t = hills ? T_DIRT : T_ROAD;
-            } else if(hills) {
-                t = T_ROCK;
             } else {
                 int bx = (x - 3) / 8, by = (y - 3) / 8;
                 int lx = (x - 3) % 8, ly = (y - 3) % 8;
                 uint32_t h = hash2(bx, by) % 10;
-                if(bx == 3 && by == 0)
-                    t = T_DIRT; // stunt park
-                else if(h < 2)
-                    t = T_PARK;
-                else if(h == 2)
-                    t = (lx >= 2 && lx <= 3 && ly >= 2 && ly <= 3) ? T_BUILD : T_PARK;
-                else if(h < 6)
-                    t = T_BUILD;
-                else if(h < 8)
-                    t = (lx == 2 || lx == 3) ? T_PARK : T_BUILD;
-                else
-                    t = (ly == 2 || ly == 3) ? T_PARK : T_BUILD;
+                bool inner = lx >= 2 && lx <= 3 && ly >= 2 && ly <= 3;
+                bool edge = lx == 0 || lx == 5 || ly == 0 || ly == 5;
+                switch(region_of(bx, by)) {
+                case R_HILLS: t = T_ROCK; break;
+                case R_STUNT: t = T_DIRT; break;
+                case R_BEACH: t = (inner && h % 3 == 0) ? T_BUILD : T_SAND; break;
+                case R_SUBURB: // little houses with yards
+                    t = ((lx <= 1 || lx >= 4) && (ly <= 1 || ly >= 4)) ? T_BUILD : T_PARK;
+                    break;
+                case R_SWAMP: t = (hash2(x, y) % 10 < 3) ? T_PARK : T_WATER; break;
+                case R_KEYS: // islands between bridges
+                    if(h < 5)
+                        t = edge ? T_SAND : (inner ? T_BUILD : T_PARK);
+                    else
+                        t = T_WATER;
+                    break;
+                case R_DOWNTOWN:
+                    if(h == 0)
+                        t = inner ? T_BUILD : T_PARK; // plaza
+                    else if(h < 7)
+                        t = T_BUILD;
+                    else
+                        t = (lx == 2 || lx == 3) ? T_PARK : T_BUILD;
+                    break;
+                default:
+                    if(h < 2)
+                        t = T_PARK;
+                    else if(h == 2)
+                        t = inner ? T_BUILD : T_PARK;
+                    else if(h < 6)
+                        t = T_BUILD;
+                    else if(h < 8)
+                        t = (lx == 2 || lx == 3) ? T_PARK : T_BUILD;
+                    else
+                        t = (ly == 2 || ly == 3) ? T_PARK : T_BUILD;
+                    break;
+                }
             }
             g->map[y][x] = t;
         }
@@ -880,7 +921,7 @@ static void player_move(Game* g) {
 
     uint8_t under = tile_at(g, (int)(g->px / TILE), (int)(g->py / TILE));
     float maxs;
-    if(under == T_PARK)
+    if(under == T_PARK || under == T_SAND)
         maxs = bike ? 1.8f : 1.3f;
     else if(under == T_DIRT)
         maxs = bike ? 3.4f : 2.0f;
@@ -1278,6 +1319,7 @@ enum {
     SP_KAI,
     SP_LENA,
     SP_SABLE,
+    SP_TREE,
     SP_PCAR, // the player's own vehicle, seen from outside in cutscenes
     SP_PBIKE_RIDDEN,
 };
@@ -1349,13 +1391,28 @@ static void blit_fixed(Game* g, const Bmp* b, int cx, int bottom, int s, int rot
 static float block_h(int tx, int ty) {
     int bx = (tx - 3) / 8, by = (ty - 3) / 8;
     uint32_t h = hash2(bx, by);
+    switch(region_of(bx, by)) {
+    case R_DOWNTOWN: {
+        static const float dt[6] = {3.0f, 3.8f, 4.6f, 5.4f, 6.2f, 7.2f};
+        return dt[(h >> 8) % 6];
+    }
+    case R_SUBURB: return 0.95f + (hash2(tx / 2, ty / 2) % 3) * 0.15f;
+    case R_BEACH: return 0.85f;
+    case R_KEYS: return 1.3f;
+    default: break;
+    }
     if(h % 10 == 2) return 1.2f;
     static const float hs[6] = {1.4f, 1.9f, 2.4f, 3.0f, 3.6f, 4.4f};
     return hs[(h >> 8) % 6];
 }
 
 static uint8_t block_style(int tx, int ty) {
-    return (hash2((tx - 3) / 8, (ty - 3) / 8) >> 12) % 3;
+    int bx = (tx - 3) / 8, by = (ty - 3) / 8;
+    uint8_t r = region_of(bx, by);
+    if(r == R_SUBURB || r == R_BEACH || r == R_KEYS) return 3;
+    uint8_t st = (hash2(bx, by) >> 12) % 3;
+    if(r == R_DOWNTOWN && st == 2) st = 1; // downtown: towers, no brick
+    return st;
 }
 
 static float rock_h(int tx, int ty, float u) {
@@ -1458,7 +1515,16 @@ static bool floor_px(Game* g, float wx, float wy, bool detail) {
         return false;
     }
     case T_PARK: return (hash2((int)(wx * 6), (int)(wy * 6)) & 7) == 0;
+    case T_SAND: {
+        float rp = v * 2.5f + u * 0.7f;
+        if(detail && (rp - floorf(rp)) < 0.05f) return true; // wind ripples
+        return (hash2((int)(wx * 7), (int)(wy * 7)) % 11) == 0;
+    }
     case T_WATER: {
+        // surf where water meets land
+        if((u < 0.12f && passable(tile_at(g, tx - 1, ty))) || (u > 0.88f && passable(tile_at(g, tx + 1, ty))) ||
+           (v < 0.12f && passable(tile_at(g, tx, ty - 1))) || (v > 0.88f && passable(tile_at(g, tx, ty + 1))))
+            return ((int)(u * 9 + v * 9 + g->tick / 6)) & 1;
         float w = v * 3 + (u < 0.5f ? u : 1 - u) * 0.8f + g->tick * 0.02f;
         w -= floorf(w);
         return w < 0.2f;
@@ -1517,6 +1583,17 @@ static bool building_px(uint8_t style, bool dark, float u, float z, float H, flo
         bool mortar = (row - ri) < 0.18f || (bu - floorf(bu)) < 0.08f;
         if(dark) return !mortar && d50 ? true : mortar ? false : ((x + y) % 4 == 0);
         return mortar;
+    }
+    case 3: { // house / beach hut: plain walls, a door, a window, dark roof band
+        if(z > H - 0.2f) return (z > H - 0.06f) || ((x + y) & 1) == 0; // roof edge + tiles
+        bool door = u > 0.12f && u < 0.32f && z < 0.62f;
+        bool win = u > 0.5f && u < 0.85f && z > 0.38f && z < 0.68f;
+        if(door) return !(u > 0.27f && u < 0.3f && z > 0.28f && z < 0.34f); // knob
+        if(win) return (u < 0.54f || u > 0.81f || z < 0.42f || z > 0.64f || (u > 0.66f && u < 0.69f));
+        if(far) return dark && ((x + y) & 1) == 0;
+        float sd = z * 7;
+        bool siding = (sd - floorf(sd)) < 0.12f;
+        return dark ? (siding || ((x + y) % 4) == 0) : siding && (x & 1);
     }
     default: { // classic window grid
         if(far) return dark ? d50 : false;
@@ -1667,19 +1744,13 @@ static void render_sprites(Game* g, const Cam* c, bool cut) {
         float hx = cosf(g->pa), hy = sinf(g->pa);
         if(g->in_car)
             add_spr(spr, &n, ux, uy, g->veh == V_BIKE ? SP_PBIKE_RIDDEN : SP_PCAR, hx, hy);
-        float lx, ly;
-        lena_spot(g, ux, uy, &lx, &ly);
-        if(g->cs_lena) add_spr(spr, &n, lx, ly, SP_LENA, 0, 0);
-        if(g->cs_sable) add_spr(spr, &n, ux + (ux - lx), uy + (uy - ly), SP_SABLE, 0, 0);
+
     } else {
         if(g->mission == MS_NONE) {
             add_spr(spr, &n, g->mk_x / (float)TILE, g->mk_y / (float)TILE, SP_BM, 0, 0);
             if(g->chapter < N_CHAPTERS) {
                 float sx = CHAPTERS[g->chapter].mx + 0.5f, sy = CHAPTERS[g->chapter].my + 0.5f;
-                float lx, ly;
                 add_spr(spr, &n, sx, sy, SP_BSTORY, 0, 0);
-                lena_spot(g, sx, sy, &lx, &ly);
-                add_spr(spr, &n, lx, ly, SP_LENA, 0, 0);
             }
         } else if(g->mission == MS_DELIVER || g->mission == MS_BIKE) {
             add_spr(spr, &n, g->m_tx / (float)TILE, g->m_ty / (float)TILE, SP_BX, 0, 0);
@@ -1710,11 +1781,18 @@ static void render_sprites(Game* g, const Cam* c, bool cut) {
     int ctx = (int)c->cx, cty = (int)c->cy;
     for(int ty = cty - 12; ty <= cty + 12; ty++)
         for(int tx = ctx - 12; tx <= ctx + 12; tx++) {
-            if(tile_at(g, tx, ty) != T_PARK) continue;
+            uint8_t tt = tile_at(g, tx, ty);
+            if(tt != T_PARK && tt != T_SAND) continue;
+            uint8_t rg = tile_region(tx, ty);
+            if(rg == R_SUBURB || rg == R_SWAMP) {
+                if(tt == T_PARK && hash2(tx * 5, ty * 3) % 3 == 0)
+                    add_spr(spr, &n, tx + 0.5f, ty + 0.5f, SP_TREE, 0, 0);
+                continue;
+            }
             if(hash2(tx * 5, ty * 3) % 3) continue;
             bool by_road = drivable(tile_at(g, tx + 1, ty)) || drivable(tile_at(g, tx - 1, ty)) ||
                            drivable(tile_at(g, tx, ty + 1)) || drivable(tile_at(g, tx, ty - 1));
-            if(by_road) add_spr(spr, &n, tx + 0.5f, ty + 0.5f, SP_PALM, 0, 0);
+            if(by_road || tt == T_SAND) add_spr(spr, &n, tx + 0.5f, ty + 0.5f, SP_PALM, 0, 0);
         }
 
     float inv = 1.0f / (c->plx * c->dy - c->dx * c->ply);
@@ -1765,6 +1843,7 @@ static void render_sprites(Game* g, const Cam* c, bool cut) {
         case SP_SABLE: b = &SABLE; unit = 0.038f; break;
         case SP_WRECK: b = &WRECK; break;
         case SP_PALM: b = &PALM; unit = 0.13f; break;
+        case SP_TREE: b = &TREE; unit = 0.11f; break;
         case SP_RAMP: b = &RAMP; unit = 0.055f; break;
         case SP_CASH:
             b = &CASH;
@@ -1826,6 +1905,7 @@ static void render_radar(Game* g, const Cam* c) {
             case T_ROCK: b = true; break;
             case T_WATER: b = (x & 1) && (y & 1); break;
             case T_DIRT: b = ((x + y) % 4) == 0; break;
+            case T_SAND: b = ((x * 3 + y) % 7) == 0; break;
             case T_RAMP:
             case T_SPRAY: b = true; break;
             default: b = false; break;
@@ -1897,9 +1977,13 @@ typedef struct {
     float wx, wy, wz;
     float fx, fy, rx, ry;
     int nf;
+    float sc;
 } MCtx;
 
 static void m_world(const MCtx* m, float X, float Y, float Z, float* ox, float* oy, float* oz) {
+    X *= m->sc;
+    Y *= m->sc;
+    Z *= m->sc;
     *ox = m->wx + m->rx * X + m->fx * Y;
     *oy = m->wy + m->ry * X + m->fy * Y;
     *oz = m->wz + Z;
@@ -2004,9 +2088,29 @@ static void add3(float* o, const float* a, const float* d, float l) {
     o[2] = a[2] + d[2] * l;
 }
 
-static void build_kai(Game* g, MCtx* m, float ph, bool moving) {
-    const float JACKET = 0.2f, JEANS = 0.55f, SKIN = 1.0f, DARK = 0.03f;
+// Character looks (all original designs)
+enum { HAIR_SHORT, HAIR_LONG, HAIR_HAT };
+
+typedef struct {
+    float sc;
+    float top, pants, skin, hair, shoes;
+    float sh_w, waist_w, hip_w; // shoulder / waist / hip half widths
+    uint8_t hair_style;
+    bool open_jacket; // white tee under an open jacket
+    bool crop_top;    // bare midriff
+    bool tie, shades, stubble, collar;
+} Look;
+
+// Kai: dark leather jacket with collar, white tee, jeans, short hair, stubble
+static const Look LOOK_KAI = {1.0f, 0.2f, 0.55f, 1.0f, 0.03f, 0.03f, 0.165f, 0.11f, 0.12f, HAIR_SHORT, true, false, false, false, true, true};
+// Lena: light cropped jacket, dark leggings, long hair in a ponytail, light sneakers
+static const Look LOOK_LENA = {0.93f, 0.7f, 0.12f, 1.0f, 0.03f, 0.85f, 0.14f, 0.09f, 0.115f, HAIR_LONG, false, true, false, false, false, false};
+// Sable: black suit, white shirt and tie, wide-brim hat, shades
+static const Look LOOK_SABLE = {1.05f, 0.08f, 0.08f, 1.0f, 0.03f, 0.03f, 0.19f, 0.15f, 0.14f, HAIR_HAT, true, false, true, true, false, true};
+
+static void build_person(Game* g, MCtx* m, float ph, bool moving, const Look* L) {
     float sw = moving ? sinf(ph) : 0;
+    float breathe = moving ? 0 : 0.004f * sinf(g->tick * 0.15f);
     float d[3], k[3], a[3], t[3];
     // legs with knees
     for(int side = -1; side <= 1; side += 2) {
@@ -2016,53 +2120,92 @@ static void build_kai(Game* g, MCtx* m, float ph, bool moving) {
         float hip[3] = {side * 0.06f, 0, 0.47f};
         limb_dir(th, d);
         add3(k, hip, d, 0.23f);
-        seg(g, m, hip, k, 0.055f, 0.06f, 0.045f, 0.048f, 6, JEANS, false);
+        seg(g, m, hip, k, 0.055f, 0.06f, 0.045f, 0.048f, 6, L->pants, false);
         limb_dir(th - bend, d);
         add3(a, k, d, 0.22f);
-        seg(g, m, k, a, 0.045f, 0.048f, 0.036f, 0.04f, 6, JEANS, false);
+        seg(g, m, k, a, 0.045f, 0.048f, 0.036f, 0.04f, 6, L->pants, false);
         float toe[3] = {a[0], a[1] + 0.1f, a[2] - 0.005f};
         float heel[3] = {a[0], a[1] - 0.03f, a[2] - 0.005f};
-        seg(g, m, heel, toe, 0.042f, 0.03f, 0.04f, 0.025f, 4, DARK, true);
+        seg(g, m, heel, toe, 0.042f, 0.03f, 0.04f, 0.025f, 4, L->shoes, true);
     }
-    // pelvis, torso (wide shoulders, narrow waist), open jacket over a white tee
-    float p0[3] = {0, 0, 0.43f}, p1[3] = {0, 0, 0.51f}, p2[3] = {0, 0, 0.75f};
-    seg(g, m, p0, p1, 0.12f, 0.07f, 0.115f, 0.07f, 6, JEANS, true);
-    float b0[3] = {0, 0, 0.5f}, b1[3] = {0, 0, 0.53f};
-    seg(g, m, b0, b1, 0.118f, 0.072f, 0.118f, 0.072f, 6, DARK, false);
-    seg(g, m, p1, p2, 0.11f, 0.068f, 0.165f, 0.08f, 8, JACKET, true);
-    float s0[3] = {0, 0.066f, 0.53f}, s1[3] = {0, 0.078f, 0.73f};
-    seg(g, m, s0, s1, 0.032f, 0.004f, 0.045f, 0.004f, 4, 1.0f, false);
+    // pelvis and torso
+    float p0[3] = {0, 0, 0.43f}, p1[3] = {0, 0, 0.51f};
+    seg(g, m, p0, p1, L->hip_w, 0.07f, L->waist_w + 0.005f, 0.07f, 6, L->pants, true);
+    float top0 = L->crop_top ? 0.6f : 0.46f, top1 = 0.75f + breathe;
+    if(L->crop_top) {
+        float mid0[3] = {0, 0, 0.5f}, mid1[3] = {0, 0, 0.6f};
+        seg(g, m, mid0, mid1, L->waist_w, 0.062f, L->waist_w + 0.01f, 0.065f, 6, L->skin, false);
+    }
+    float tb[3] = {0, 0, top0}, tt[3] = {0, 0, top1};
+    float wb = L->crop_top ? L->waist_w + 0.015f : L->waist_w + 0.01f;
+    seg(g, m, tb, tt, wb, 0.07f, L->sh_w, 0.08f, 8, L->top, true);
+    if(L->open_jacket) { // shirt showing through the open front
+        float s0[3] = {0, 0.068f, top0 + 0.04f}, s1[3] = {0, 0.079f, top1 - 0.02f};
+        seg(g, m, s0, s1, 0.03f, 0.004f, 0.045f, 0.004f, 4, 1.0f, false);
+        if(L->tie) {
+            float t0[3] = {0, 0.082f, top0 + 0.08f}, t1[3] = {0, 0.083f, top1 - 0.03f};
+            seg(g, m, t0, t1, 0.014f, 0.003f, 0.01f, 0.003f, 4, 0.0f, false);
+        }
+    }
+    if(L->collar) {
+        for(int side = -1; side <= 1; side += 2) {
+            float c0[3] = {side * 0.045f, 0.05f, top1 - 0.04f}, c1[3] = {side * 0.05f, 0.045f, top1 + 0.03f};
+            seg(g, m, c0, c1, 0.02f, 0.012f, 0.028f, 0.012f, 4, L->top * 0.6f, true);
+        }
+    }
     // arms with elbows
     for(int side = -1; side <= 1; side += 2) {
         float s = side < 0 ? -sw : sw;
         float th = 0.45f * s;
-        float sh[3] = {side * 0.175f, 0, 0.73f};
+        float sh[3] = {side * (L->sh_w + 0.01f), 0, 0.73f + breathe};
         limb_dir(th, d);
         add3(k, sh, d, 0.2f);
-        seg(g, m, sh, k, 0.048f, 0.05f, 0.04f, 0.042f, 6, JACKET, true);
+        seg(g, m, sh, k, 0.048f, 0.05f, 0.04f, 0.042f, 6, L->top, true);
         limb_dir(th + 0.35f, d);
         add3(a, k, d, 0.19f);
-        seg(g, m, k, a, 0.04f, 0.042f, 0.032f, 0.034f, 6, JACKET, false);
+        seg(g, m, k, a, 0.04f, 0.042f, 0.032f, 0.034f, 6, L->top, false);
         add3(t, a, d, 0.06f);
-        seg(g, m, a, t, 0.03f, 0.028f, 0.025f, 0.022f, 4, SKIN, true);
+        seg(g, m, a, t, 0.03f, 0.028f, 0.025f, 0.022f, 4, L->skin, true);
     }
-    // neck, jaw with stubble, head, hair
+    // neck, jaw, head
     float n0[3] = {0, 0, 0.74f}, n1[3] = {0, 0, 0.79f};
-    seg(g, m, n0, n1, 0.038f, 0.04f, 0.036f, 0.04f, 6, SKIN, false);
+    seg(g, m, n0, n1, 0.036f, 0.038f, 0.034f, 0.038f, 6, L->skin, false);
     float j0[3] = {0, 0.008f, 0.785f}, j1[3] = {0, 0.008f, 0.84f};
-    seg(g, m, j0, j1, 0.045f, 0.05f, 0.064f, 0.07f, 8, 0.75f, true);
+    seg(g, m, j0, j1, 0.043f, 0.048f, 0.062f, 0.068f, 8, L->stubble ? 0.72f : L->skin, true);
     float h0[3] = {0, 0.005f, 0.84f}, h1[3] = {0, 0, 0.93f};
-    seg(g, m, h0, h1, 0.064f, 0.07f, 0.07f, 0.074f, 8, SKIN, false);
-    float hr0[3] = {0, -0.008f, 0.905f}, hr1[3] = {0, -0.012f, 0.975f};
-    seg(g, m, hr0, hr1, 0.076f, 0.08f, 0.058f, 0.06f, 8, DARK, true);
-    float bh0[3] = {0, -0.05f, 0.83f}, bh1[3] = {0, -0.045f, 0.93f};
-    seg(g, m, bh0, bh1, 0.062f, 0.03f, 0.07f, 0.035f, 6, DARK, false);
-    // eyes and brows on the front of the face
-    for(int side = -1; side <= 1; side += 2) {
-        float e0[3] = {side * 0.026f, 0.07f, 0.875f}, e1[3] = {side * 0.026f, 0.072f, 0.89f};
-        seg(g, m, e0, e1, 0.011f, 0.004f, 0.011f, 0.004f, 4, 0.0f, true);
-        float w0[3] = {side * 0.026f, 0.071f, 0.898f}, w1[3] = {side * 0.026f, 0.072f, 0.905f};
-        seg(g, m, w0, w1, 0.017f, 0.004f, 0.017f, 0.004f, 4, 0.0f, true);
+    seg(g, m, h0, h1, 0.062f, 0.068f, 0.068f, 0.072f, 8, L->skin, false);
+    // hair / hat
+    if(L->hair_style == HAIR_HAT) {
+        float b0[3] = {0, 0, 0.925f}, b1[3] = {0, 0, 0.94f};
+        seg(g, m, b0, b1, 0.13f, 0.13f, 0.13f, 0.13f, 8, L->hair, true); // brim
+        float c0[3] = {0, 0, 0.94f}, c1[3] = {0, 0, 1.03f};
+        seg(g, m, c0, c1, 0.075f, 0.075f, 0.065f, 0.065f, 8, L->hair, true);
+        float r0[3] = {0, 0, 0.94f}, r1[3] = {0, 0, 0.96f};
+        seg(g, m, r0, r1, 0.077f, 0.077f, 0.076f, 0.076f, 8, 0.9f, false); // hat band
+    } else {
+        float hr0[3] = {0, -0.008f, 0.905f}, hr1[3] = {0, -0.012f, 0.975f};
+        seg(g, m, hr0, hr1, 0.074f, 0.078f, 0.056f, 0.058f, 8, L->hair, true);
+        if(L->hair_style == HAIR_LONG) {
+            float lb0[3] = {0, -0.05f, 0.7f}, lb1[3] = {0, -0.05f, 0.94f};
+            seg(g, m, lb0, lb1, 0.07f, 0.03f, 0.074f, 0.035f, 6, L->hair, true);
+            float pt0[3] = {0, -0.09f, 0.93f}, pt1[3] = {0, -0.12f, 0.72f};
+            seg(g, m, pt0, pt1, 0.025f, 0.025f, 0.012f, 0.012f, 4, L->hair, true); // ponytail
+        } else {
+            float bh0[3] = {0, -0.05f, 0.83f}, bh1[3] = {0, -0.045f, 0.93f};
+            seg(g, m, bh0, bh1, 0.06f, 0.03f, 0.068f, 0.035f, 6, L->hair, false);
+        }
+    }
+    // face
+    if(L->shades) {
+        float g0[3] = {0, 0.068f, 0.872f}, g1[3] = {0, 0.07f, 0.895f};
+        seg(g, m, g0, g1, 0.058f, 0.004f, 0.058f, 0.004f, 4, 0.0f, true);
+    } else {
+        for(int side = -1; side <= 1; side += 2) {
+            float e0[3] = {side * 0.026f, 0.07f, 0.875f}, e1[3] = {side * 0.026f, 0.072f, 0.89f};
+            seg(g, m, e0, e1, 0.011f, 0.004f, 0.011f, 0.004f, 4, 0.0f, true);
+            float w0[3] = {side * 0.026f, 0.071f, 0.898f}, w1[3] = {side * 0.026f, 0.072f, 0.905f};
+            seg(g, m, w0, w1, 0.017f, 0.004f, 0.017f, 0.004f, 4, 0.0f, true);
+        }
     }
 }
 
@@ -2118,9 +2261,17 @@ static inline bool mask_at(Game* g, int x, int y) {
 }
 
 // draw Kai standing at world (wx,wy) facing ang
-static void render_model(Game* g, const Cam* c, float wx, float wy, float wz, float ang, float walk) {
-    MCtx m = {c, wx, wy, wz, cosf(ang), sinf(ang), -sinf(ang), cosf(ang), 0};
-    build_kai(g, &m, walk, walk != 0);
+static void render_person(
+    Game* g,
+    const Cam* c,
+    float wx,
+    float wy,
+    float wz,
+    float ang,
+    float walk,
+    const Look* L) {
+    MCtx m = {c, wx, wy, wz, cosf(ang), sinf(ang), -sinf(ang), cosf(ang), 0, L->sc};
+    build_person(g, &m, walk, walk != 0, L);
     int nf = m.nf;
     for(int i = 1; i < nf; i++) {
         Face k = g->faces[i];
@@ -2189,19 +2340,73 @@ static void render_play(Game* g) {
             if(bike && b == &BIKE_SIDE) s = 1;
             blit_fixed(g, b, 64 + lean, 63 - lift, s, rot, flip);
         } else {
-            render_model(g, &c, g->px / TILE, g->py / TILE, 0, g->pa, g->walking ? g->walk_ph : 0);
+            render_person(g, &c, g->px / TILE, g->py / TILE, 0, g->pa, g->walking ? g->walk_ph : 0, &LOOK_KAI);
         }
+    }
+    // Lena waits for Kai next to the story marker
+    if(g->mission == MS_NONE && g->chapter < N_CHAPTERS) {
+        float sx = CHAPTERS[g->chapter].mx + 0.5f, sy = CHAPTERS[g->chapter].my + 0.5f, lx, ly;
+        lena_spot(g, sx, sy, &lx, &ly);
+        float d = (lx - c.cx) * c.dx + (ly - c.cy) * c.dy;
+        if(d > 0.4f && d < 14)
+            render_person(g, &c, lx, ly, 0, atan2f(g->py / TILE - ly, g->px / TILE - lx), 0, &LOOK_LENA);
     }
     render_radar(g, &c);
 }
 
+typedef struct {
+    float x, y, ang;
+    const Look* look;
+    bool on;
+} Actor;
+
+// Kai at the player, Lena beside him, Sable opposite; everyone faces Kai
+static void cut_cast(Game* g, Actor* kai, Actor* lena, Actor* sable) {
+    float ux = g->px / TILE, uy = g->py / TILE, lx, ly;
+    lena_spot(g, ux, uy, &lx, &ly);
+    float sx = ux + (ux - lx), sy = uy + (uy - ly);
+    if(!passable(tile_at(g, (int)floorf(sx), (int)floorf(sy)))) {
+        sx = ux + (ly - uy);
+        sy = uy - (lx - ux);
+    }
+    float look_at_x = g->cs_lena ? lx : sx, look_at_y = g->cs_lena ? ly : sy;
+    *kai = (Actor){ux, uy, atan2f(look_at_y - uy, look_at_x - ux), &LOOK_KAI, !g->in_car};
+    *lena = (Actor){lx, ly, atan2f(uy - ly, ux - lx), &LOOK_LENA, g->cs_lena};
+    *sable = (Actor){sx, sy, atan2f(uy - sy, ux - sx), &LOOK_SABLE, g->cs_sable};
+}
+
 static void render_cut(Game* g) {
     Cam c;
-    float ux = g->px / TILE, uy = g->py / TILE;
-    make_cam(g, &c, ux, uy, g->cs_ang, 2.4f, 0.65f);
+    Actor cast[3];
+    cut_cast(g, &cast[0], &cast[1], &cast[2]);
+    const Line* l = &g->cs->lines[g->cs_line];
+    const Actor* spk = NULL;
+    if(l->who == WHO_KAI && cast[0].on) spk = &cast[0];
+    if(l->who == WHO_LENA) spk = &cast[1];
+    if(l->who == WHO_SABLE) spk = &cast[2];
+    if(spk) {
+        // close-up from the front, three-quarter angle, slow drift
+        float va = spk->ang + PI_F + 0.45f + 0.15f * sinf(g->tick * 0.02f);
+        make_cam(g, &c, spk->x, spk->y, va, 1.25f, 0.86f);
+    } else {
+        make_cam(g, &c, g->px / TILE, g->py / TILE, g->cs_ang, 2.6f, 0.75f);
+    }
     render_scene(g, &c, true);
-    if(!g->in_car) render_model(g, &c, ux, uy, 0, g->pa, 0);
-    // letterbox
+    // draw actors far to near
+    int order[3] = {0, 1, 2};
+    float dep[3];
+    for(int i = 0; i < 3; i++) dep[i] = (cast[i].x - c.cx) * c.dx + (cast[i].y - c.cy) * c.dy;
+    for(int i = 0; i < 3; i++)
+        for(int j = i + 1; j < 3; j++)
+            if(dep[order[j]] > dep[order[i]]) {
+                int t = order[i];
+                order[i] = order[j];
+                order[j] = t;
+            }
+    for(int i = 0; i < 3; i++) {
+        const Actor* a = &cast[order[i]];
+        if(a->on && dep[order[i]] > 0.3f) render_person(g, &c, a->x, a->y, 0, a->ang, 0, a->look);
+    }
     for(int y = 0; y < 5; y++)
         for(int x = 0; x < SCR_W; x++) fbp(g, x, y, true);
 }
@@ -2211,57 +2416,63 @@ static void render_title(Game* g) {
     // orbit around Kai so the 3D model shows from every side
     make_cam(g, &c, g->px / TILE, g->py / TILE, g->pa, 2.6f, 0.9f);
     render_scene(g, &c, false);
-    render_model(g, &c, g->px / TILE, g->py / TILE, 0, 0.3f, 0);
+    render_person(g, &c, g->px / TILE, g->py / TILE, 0, 0.3f, 0, &LOOK_KAI);
 }
 
 // whole-city map, 1 pixel per tile
 static void render_fullmap(Game* g) {
     memset(g->fb, 0, sizeof(g->fb));
     const int x0 = 32;
-    for(int ty = 0; ty < MAP_H; ty++)
-        for(int tx = 0; tx < MAP_W; tx++) {
-            int x = x0 + tx, y = ty;
+    // 96 tiles -> 64 pixels (1.5 tiles per pixel)
+    for(int y = 0; y < 64; y++)
+        for(int x = 0; x < 64; x++) {
+            int tx = x * 3 / 2, ty = y * 3 / 2;
+            int px = x0 + x;
             bool b;
             switch(g->map[ty][tx]) {
             case T_BUILD: b = true; break;
-            case T_ROCK: b = ((x + y) & 1) == 0; break;
-            case T_PARK: b = (x & 1) && (y & 1); break;
-            case T_WATER: b = (y % 3 == 0) && ((x + y / 3) % 4 == 0); break;
-            case T_DIRT: b = ((x + y) % 3) == 0; break;
+            case T_ROCK: b = ((px + y) & 1) == 0; break;
+            case T_PARK: b = (px & 1) && (y & 1); break;
+            case T_WATER: b = (y % 3 == 0) && ((px + y / 3) % 4 == 0); break;
+            case T_DIRT: b = ((px + y) % 3) == 0; break;
+            case T_SAND: b = ((px * 3 + y) % 7) == 0; break;
             case T_RAMP:
             case T_SPRAY: b = true; break;
             default: b = false; break;
             }
-            fbp(g, x, y, b);
+            fbp(g, px, y, b);
         }
     for(int y = 0; y < SCR_H; y++) {
         fbp(g, x0 - 1, y, true);
-        fbp(g, x0 + MAP_W, y, true);
+        fbp(g, x0 + 64, y, true);
     }
+#define MAPX(t) (x0 + (int)((t) * 2 / 3))
+#define MAPY(t) ((int)((t) * 2 / 3))
     bool on = (g->tick / 6) & 1;
-    // markers
     if(g->mission == MS_NONE) {
-        int mx = x0 + g->mk_x / TILE, my = g->mk_y / TILE;
+        int mx = MAPX(g->mk_x / TILE), my = MAPY(g->mk_y / TILE);
         for(int a = -1; a <= 1; a++)
             for(int b2 = -1; b2 <= 1; b2++) fbp(g, mx + a, my + b2, a == 0 && b2 == 0 ? false : on);
         if(g->chapter < N_CHAPTERS) {
-            int sx = x0 + CHAPTERS[g->chapter].mx, sy = CHAPTERS[g->chapter].my;
+            int sx = MAPX(CHAPTERS[g->chapter].mx), sy = MAPY(CHAPTERS[g->chapter].my);
             for(int a = -2; a <= 2; a++) {
                 fbp(g, sx + a, sy, on);
                 fbp(g, sx, sy + a, on);
             }
         }
     } else if(g->mission == MS_DELIVER || g->mission == MS_BIKE) {
-        int tx = x0 + g->m_tx / TILE, ty = g->m_ty / TILE;
+        int tx = MAPX(g->m_tx / TILE), ty = MAPY(g->m_ty / TILE);
         for(int a = -2; a <= 2; a++) {
             fbp(g, tx + a, ty + a, on);
             fbp(g, tx + a, ty - a, on);
         }
     }
-    int px = x0 + (int)(g->px / TILE), py = (int)(g->py / TILE);
+    int px = MAPX(g->px / TILE), py = MAPY(g->py / TILE);
     for(int a = -1; a <= 1; a++)
         for(int b2 = -1; b2 <= 1; b2++) fbp(g, px + a, py + b2, !on || (a == 0 && b2 == 0));
     fbp(g, px + (int)lroundf(cosf(g->pa) * 3), py + (int)lroundf(sinf(g->pa) * 3), true);
+#undef MAPX
+#undef MAPY
 }
 
 // ---------------------------------------------------------------- canvas overlays
