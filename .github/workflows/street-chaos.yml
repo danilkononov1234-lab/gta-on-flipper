@@ -4,7 +4,10 @@ on:
   push:
     paths:
       - 'street_chaos/**'
+      - '!street_chaos/build/**'
       - '.github/workflows/street-chaos.yml'
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -24,8 +27,28 @@ jobs:
       - run: pip install ufbt
       - run: ${{ matrix.sdk }}
       - run: cd street_chaos && ufbt
+      - run: mkdir -p out && cp street_chaos/dist/street_chaos.fap out/street_chaos_${{ matrix.name }}.fap
       - uses: actions/upload-artifact@v4
         with:
           name: street-chaos-${{ matrix.name }}
-          path: street_chaos/dist/*.fap
+          path: out/*.fap
           if-no-files-found: error
+
+  commit:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Commit built FAPs into street_chaos/build
+        run: |
+          mkdir -p street_chaos/build
+          cp out/*.fap street_chaos/build/
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add street_chaos/build
+          git diff --cached --quiet || git commit -m "Built Street Chaos FAPs [skip ci]"
+          git push
