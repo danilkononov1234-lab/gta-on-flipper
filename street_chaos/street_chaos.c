@@ -1,6 +1,7 @@
 // Street Chaos 3D - an original third-person open-world crime game for Flipper Zero.
 // Raycast city with mountains, cars, motorbikes, stunt ramps, police and a story.
 
+#pragma GCC optimize("O2")
 #include <string.h>
 #include <furi.h>
 #include <furi_hal.h>
@@ -74,6 +75,8 @@ enum { W_FIST, W_PISTOL, W_SHOTGUN, W_SMG, W_COUNT };
 #define HOR_DEFAULT 27
 #define AIM_Y       32 // crosshair row in first-person aim
 static int g_hor = HOR_DEFAULT;
+// level of detail: 2 full, 1 half-res floor & lighter models, 0 lowest
+static uint8_t g_lod = 2;
 static const char* const WEAPON_EN[W_COUNT] = {"FISTS", "PISTOL", "SHOTGUN", "SMG"};
 static const char* const WEAPON_RU[W_COUNT] = {"КУЛАКИ", "ПИСТОЛЕТ", "ДРОБОВИК", "ПП"};
 #define WEAPON_NAME (g_lang ? WEAPON_RU : WEAPON_EN)
@@ -324,11 +327,16 @@ typedef struct {
     NotificationApp* notif;
     FuriMutex* mutex;
 
-    uint8_t fb[SCR_W * SCR_H / 8];
+    uint8_t fb[SCR_W * SCR_H / 8];    // back buffer (main thread renders here)
+    uint8_t front[SCR_W * SCR_H / 8]; // shown by the GUI thread
+    uint16_t fps;
+    uint8_t frame_ms;
     float zbuf[SCR_W];
     Spr spr[MAX_SPR];
     Face faces[MAX_FACES];
     uint8_t mask[SCR_W * SCR_H / 8]; // hero silhouette
+    uint8_t radar[33 * 5];           // cached minimap pixels (33x33)
+    uint32_t radar_tick;
     float cam_a;   // camera yaw, lags behind the hero for a 3D feel
     float walk_ph; // walk cycle phase
 } Game;
@@ -1931,7 +1939,7 @@ enum {
 };
 
 
-static inline void fbp(Game* g, int x, int y, bool black) {
+static inline __attribute__((always_inline)) void fbp(Game* g, int x, int y, bool black) {
     if(x < 0 || y < 0 || x >= SCR_W || y >= SCR_H) return;
     uint8_t* p = &g->fb[y * (SCR_W / 8) + (x >> 3)];
     uint8_t m = (uint8_t)(1u << (x & 7));
@@ -2071,10 +2079,31 @@ static void render_sky(Game* g, float a) {
     }
 }
 
-static bool floor_px(Game* g, float wx, float wy, bool detail) {
-    int tx = (int)floorf(wx), ty = (int)floorf(wy);
+typedef struct {
+    int tx, ty;
+    uint8_t t;
+    bool nl, nr, nt, nb; // neighbour not drivable (road edges)
+} TileCache;
+
+static inline int ffloor(float v) {
+    return (int)(v + 1024.0f) - 1024;
+}
+
+static bool floor_px(Game* g, float wx, float wy, bool detail, TileCache* tc) {
+    int tx = ffloor(wx), ty = ffloor(wy);
     float u = wx - tx, v = wy - ty;
-    uint8_t t = tile_at(g, tx, ty);
+    if(tx != tc->tx || ty != tc->ty) {
+        tc->tx = tx;
+        tc->ty = ty;
+        tc->t = tile_at(g, tx, ty);
+        if(tc->t == T_ROAD) {
+            tc->nl = !drivable(tile_at(g, tx - 1, ty));
+            tc->nr = !drivable(tile_at(g, tx + 1, ty));
+            tc->nt = !drivable(tile_at(g, tx, ty - 1));
+            tc->nb = !drivable(tile_at(g, tx, ty + 1));
+        }
+    }
+    uint8_t t = tc->t;
     switch(t) {
     case T_SPRAY: return (((int)(u * 4)) + ((int)(v * 4))) & 1;
     case T_PIER: {
@@ -2094,10 +2123,10 @@ static bool floor_px(Game* g, float wx, float wy, bool detail) {
     }
     case T_ROAD: {
         const float SW = 0.3f;
-        bool l = u < SW && !drivable(tile_at(g, tx - 1, ty));
-        bool r = u > 1 - SW && !drivable(tile_at(g, tx + 1, ty));
-        bool t_ = v < SW && !drivable(tile_at(g, tx, ty - 1));
-        bool b = v > 1 - SW && !drivable(tile_at(g, tx, ty + 1));
+        bool l = u < SW && tc->nl;
+        bool r = u > 1 - SW && tc->nr;
+        bool t_ = v < SW && tc->nt;
+        bool b = v > 1 - SW && tc->nb;
         if(l || r || t_ || b) {
             if((l && u > SW - 0.06f) || (r && u < 1 - SW + 0.06f) || (t_ && v > SW - 0.06f) ||
                (b && v < 1 - SW + 0.06f))
@@ -2151,75 +2180,109 @@ static void render_floor(Game* g, const Cam* c) {
     float r1x = c->dx + c->plx, r1y = c->dy + c->ply;
     for(int y = HORIZON + 1; y < SCR_H; y++) {
         float rd = c->camH * FOCAL / (float)(y - HORIZON);
-        if(rd > VIEW_D) continue;
+        if(rd > (g_lod == 0 ? 14.0f : VIEW_D)) continue;
         float fx = c->cx + rd * r0x, fy = c->cy + rd * r0y;
         float sx = rd * (r1x - r0x) / SCR_W, sy = rd * (r1y - r0y) / SCR_W;
-        bool detail = rd < 10;
-        for(int x = 0; x < SCR_W; x++) {
-            if(floor_px(g, fx, fy, detail)) fbp(g, x, y, true);
+        bool detail = rd < (g_lod == 2 ? 10 : 6);
+        int step = (g_lod == 2 || rd < 3) ? 1 : 2;
+        if(g_lod == 0 && (y & 1) && rd > 4) { // every other far row reuses the one above
+            int y0 = y - 1;
+            for(int x = 0; x < SCR_W; x++)
+                if(g->fb[y0 * (SCR_W / 8) + (x >> 3)] & (1u << (x & 7))) fbp(g, x, y, true);
+            continue;
+        }
+        sx *= step;
+        sy *= step;
+        TileCache tc = {-9999, -9999, 0, false, false, false, false};
+        for(int x = 0; x < SCR_W; x += step) {
+            if(floor_px(g, fx, fy, detail, &tc)) {
+                fbp(g, x, y, true);
+                if(step == 2) fbp(g, x + 1, y, true);
+            }
             fx += sx;
             fy += sy;
         }
     }
 }
 
-static bool building_px(uint8_t style, bool dark, float u, float z, float H, float dist, int x, int y) {
-    bool far = dist > 11;
+// everything about a facade that depends only on the column (u), computed once per column
+typedef struct {
+    bool glass, glass_edge;       // shop windows
+    bool grid_win, grid_border;   // classic window grid
+    bool mull;                    // glass tower mullion
+    bool bwin, bwin_border, bm0, bm1; // brick windows / vertical mortar (even/odd rows)
+    bool door, knob, hwin, hwin_border; // houses
+} ColU;
+
+static inline void col_u(float u, ColU* k) {
+    float u4 = u * 4;
+    float f0 = u4 - (int)u4, f1 = (u4 + 0.5f) - (int)(u4 + 0.5f);
+    k->glass = u > 0.12f && u < 0.88f;
+    k->glass_edge = u < 0.16f || u > 0.84f;
+    k->grid_win = u > 0.25f && u < 0.75f;
+    k->grid_border = u < 0.3f || u > 0.7f;
+    k->mull = f0 < 0.12f;
+    k->bwin = u > 0.35f && u < 0.65f;
+    k->bwin_border = u < 0.39f || u > 0.61f;
+    k->bm0 = f0 < 0.08f;
+    k->bm1 = f1 < 0.08f;
+    k->door = u > 0.12f && u < 0.32f;
+    k->knob = u > 0.27f && u < 0.3f;
+    k->hwin = u > 0.5f && u < 0.85f;
+    k->hwin_border = u < 0.54f || u > 0.81f || (u > 0.66f && u < 0.69f);
+}
+
+static inline __attribute__((always_inline)) bool
+    building_px(uint8_t style, bool dark, const ColU* k, float z, float H, bool far, int x, int y) {
     bool d50 = ((x + y) & 1) == 0;
     if(z < 0.04f) return true;
     if(z < 0.44f) { // shop level
         if(z > 0.37f) return true;
         if(far) return dark ? d50 : false;
-        bool glass = u > 0.12f && u < 0.88f && z > 0.07f;
-        if(glass && (u < 0.16f || u > 0.84f || z < 0.1f)) return true;
+        bool glass = k->glass && z > 0.07f;
+        if(glass && (k->glass_edge || z < 0.1f)) return true;
         return glass ? (d50 && (y & 1)) : dark;
     }
     if(z > H - 0.08f) return dark ? d50 : (y & 1);
     float fz = (z - 0.44f) * 2.2f;
-    fz -= floorf(fz);
+    fz -= (int)fz;
     switch(style) {
     case 1: { // glass tower: mullions and floor bands
         if(far) return d50 || dark;
-        float m = u * 4;
-        m -= floorf(m);
-        bool line = m < 0.12f || fz < 0.1f;
+        bool line = k->mull || fz < 0.1f;
         if(dark) return line ? false : d50;
         return line || ((x & 1) && (y & 1) && (x & 2));
     }
     case 2: { // brick with small windows
-        bool win = u > 0.35f && u < 0.65f && fz > 0.35f && fz < 0.75f;
+        bool win = k->bwin && fz > 0.35f && fz < 0.75f;
         if(far) return dark ? d50 : ((x + y) % 4 == 0);
-        if(win) return dark ? false : (u < 0.39f || u > 0.61f || fz < 0.39f || fz > 0.71f || d50);
+        if(win) return dark ? false : (k->bwin_border || fz < 0.39f || fz > 0.71f || d50);
         float row = z * 10;
         int ri = (int)row;
-        float bu = u * 4 + (ri & 1) * 0.5f;
-        bool mortar = (row - ri) < 0.18f || (bu - floorf(bu)) < 0.08f;
+        bool mortar = (row - ri) < 0.18f || ((ri & 1) ? k->bm1 : k->bm0);
         if(dark) return !mortar && d50 ? true : mortar ? false : ((x + y) % 4 == 0);
         return mortar;
     }
     case 3: { // house / beach hut: plain walls, a door, a window, dark roof band
-        if(z > H - 0.2f) return (z > H - 0.06f) || ((x + y) & 1) == 0; // roof edge + tiles
-        bool door = u > 0.12f && u < 0.32f && z < 0.62f;
-        bool win = u > 0.5f && u < 0.85f && z > 0.38f && z < 0.68f;
-        if(door) return !(u > 0.27f && u < 0.3f && z > 0.28f && z < 0.34f); // knob
-        if(win) return (u < 0.54f || u > 0.81f || z < 0.42f || z > 0.64f || (u > 0.66f && u < 0.69f));
+        if(z > H - 0.2f) return (z > H - 0.06f) || ((x + y) & 1) == 0;
+        if(k->door && z < 0.62f) return !(k->knob && z > 0.28f && z < 0.34f);
+        if(k->hwin && z > 0.38f && z < 0.68f) return k->hwin_border || z < 0.42f || z > 0.64f;
         if(far) return dark && ((x + y) & 1) == 0;
         float sd = z * 7;
-        bool siding = (sd - floorf(sd)) < 0.12f;
+        bool siding = (sd - (int)sd) < 0.12f;
         return dark ? (siding || ((x + y) % 4) == 0) : siding && (x & 1);
     }
     default: { // classic window grid
         if(far) return dark ? d50 : false;
-        bool win = u > 0.25f && u < 0.75f && fz > 0.35f && fz < 0.8f;
+        bool win = k->grid_win && fz > 0.35f && fz < 0.8f;
         if(dark) return win ? false : d50;
         if(!win) return false;
-        bool border = u < 0.3f || u > 0.7f || fz < 0.42f || fz > 0.73f;
-        return border || ((x & 1) && (y & 1));
+        return k->grid_border || fz < 0.42f || fz > 0.73f || ((x & 1) && (y & 1));
     }
     }
 }
 
-static bool rock_px(bool dark, float u, float z, float H, float dist, int x, int y) {
+static inline __attribute__((always_inline)) bool rock_px(bool dark, float u, float z, float H, float dist, int x, int y) {
     if(z < 0.05f) return true;
     float snow = H - 0.9f;
     if(z > snow) {
@@ -2235,8 +2298,10 @@ static bool rock_px(bool dark, float u, float z, float H, float dist, int x, int
 }
 
 static void render_walls(Game* g, const Cam* c) {
-    for(int x = 0; x < SCR_W; x++) {
+    int xstep = g_lod == 0 ? 2 : 1; // lowest detail: every other column is a copy
+    for(int x = 0; x < SCR_W; x += xstep) {
         g->zbuf[x] = ROCK_D + 10;
+        if(xstep == 2) g->zbuf[x + 1] = ROCK_D + 10;
         float camX = 2.0f * x / SCR_W - 1.0f;
         float rdx = c->dx + c->plx * camX, rdy = c->dy + c->ply * camX;
         int mx = (int)floorf(c->cx), my = (int)floorf(c->cy);
@@ -2303,16 +2368,35 @@ static void render_walls(Game* g, const Cam* c) {
         int y0 = top < 0 ? 0 : top, y1 = bot >= SCR_H ? SCR_H - 1 : bot;
         bool dark = side == 1;
         uint8_t style = hit == T_BUILD ? block_style(mx, my) : 0;
-        for(int y = y0; y <= y1; y++) {
+        uint8_t* col = &g->fb[x >> 3];
+        uint8_t bit = (uint8_t)(1u << (x & 7));
+        ColU ku;
+        if(hit == T_BUILD) col_u(wu, &ku);
+        bool far = dist > 11;
+        float dz = dist / FOCAL;
+        float z = c->camH + (HORIZON - y0) * dz;
+        for(int y = y0; y <= y1; y++, z -= dz) {
             bool b;
             if(y == top || edge)
                 b = true;
-            else {
-                float z = c->camH + (HORIZON - y) * dist / FOCAL;
+            else
                 b = hit == T_ROCK ? rock_px(dark, wu, z, H, dist, x, y) :
-                                    building_px(style, dark, wu, z, H, dist, x, y);
+                                    building_px(style, dark, &ku, z, H, far, x, y);
+            if(b)
+                col[y * (SCR_W / 8)] |= bit;
+            else
+                col[y * (SCR_W / 8)] &= (uint8_t)~bit;
+        }
+        if(xstep == 2) {
+            g->zbuf[x + 1] = dist;
+            uint8_t bit2 = (uint8_t)(bit << 1); // x is even, so x+1 is in the same byte
+            for(int y = y0; y <= y1; y++) {
+                uint8_t* p = &col[y * (SCR_W / 8)];
+                if(*p & bit)
+                    *p |= bit2;
+                else
+                    *p &= (uint8_t)~bit2;
             }
-            fbp(g, x, y, b);
         }
     }
 }
@@ -2511,29 +2595,41 @@ static void radar_obj(Game* g, int ox, int oy, int r, float dx, float dy, const 
 static void render_radar(Game* g, const Cam* c) {
     const int ox = 16, oy = 47, r = 16;
     float ux = g->px / TILE, uy = g->py / TILE;
+    // terrain under the radar only changes on logic ticks: cache it
+    bool fresh = g->radar_tick != g->tick + 1;
+    if(fresh) g->radar_tick = g->tick + 1;
     for(int yy = -r; yy <= r; yy++)
         for(int xx = -r; xx <= r; xx++) {
             int d2 = xx * xx + yy * yy;
             if(d2 > r * r) continue;
             int x = ox + xx, y = oy + yy;
-            if(d2 > (r - 1) * (r - 1)) {
-                fbp(g, x, y, true);
+            int ci = (yy + r) * 33 + (xx + r);
+            if(!fresh) {
+                fbp(g, x, y, g->radar[ci >> 3] & (1u << (ci & 7)));
                 continue;
             }
-            float wx = ux + (xx * -c->dy - yy * c->dx);
-            float wy = uy + (xx * c->dx - yy * c->dy);
-            uint8_t t = tile_at(g, (int)floorf(wx), (int)floorf(wy));
             bool b;
-            switch(t) {
-            case T_BUILD: b = ((x + y) & 1) == 0; break;
-            case T_ROCK: b = true; break;
-            case T_WATER: b = (x & 1) && (y & 1); break;
-            case T_DIRT: b = ((x + y) % 4) == 0; break;
-            case T_SAND: b = ((x * 3 + y) % 7) == 0; break;
-            case T_RAMP:
-            case T_SPRAY: b = true; break;
-            default: b = false; break;
+            if(d2 > (r - 1) * (r - 1)) {
+                b = true;
+            } else {
+                float wx = ux + (xx * -c->dy - yy * c->dx);
+                float wy = uy + (xx * c->dx - yy * c->dy);
+                uint8_t t = tile_at(g, ffloor(wx), ffloor(wy));
+                switch(t) {
+                case T_BUILD: b = ((x + y) & 1) == 0; break;
+                case T_ROCK: b = true; break;
+                case T_WATER: b = (x & 1) && (y & 1); break;
+                case T_DIRT: b = ((x + y) % 4) == 0; break;
+                case T_SAND: b = ((x * 3 + y) % 7) == 0; break;
+                case T_RAMP:
+                case T_SPRAY: b = true; break;
+                default: b = false; break;
+                }
             }
+            if(b)
+                g->radar[ci >> 3] |= (uint8_t)(1u << (ci & 7));
+            else
+                g->radar[ci >> 3] &= (uint8_t)~(1u << (ci & 7));
             fbp(g, x, y, b);
         }
     for(int i = 0; i < MAX_NPC; i++) {
@@ -2604,11 +2700,12 @@ typedef struct {
     float sc;
     float pitch; // whole body lean (+ = forward), pivot at hip height
     bool clip;   // hide what is under the water line
+    float pc, ps; // cos/sin of pitch, filled in once per model
 } MCtx;
 
 static void m_world(const MCtx* m, float X, float Y, float Z, float* ox, float* oy, float* oz) {
     if(m->pitch != 0) {
-        float c = cosf(m->pitch), s = sinf(m->pitch);
+        float c = m->pc, s = m->ps;
         float y = Y * c + (Z - 0.5f) * s;
         float z = 0.5f + (Z - 0.5f) * c - Y * s;
         Y = y;
@@ -2622,36 +2719,54 @@ static void m_world(const MCtx* m, float X, float Y, float Z, float* ox, float* 
     *oz = m->wz + Z;
 }
 
-static void emit_poly(Game* g, MCtx* m, float P[][3], int n, float nx, float ny, float nz, float tone) {
-    if(m->nf >= MAX_FACES || n > MAX_FV) return;
-    Face* f = &g->faces[m->nf];
+
+// a model vertex transformed to world space and projected once, shared by faces
+typedef struct {
+    float wx, wy, wz;
+    float sx, sy;
+    bool ok; // in front of the camera
+} PV;
+
+static void proj_vert(const MCtx* m, const float* P, PV* o) {
+    m_world(m, P[0], P[1], P[2], &o->wx, &o->wy, &o->wz);
     const Cam* c = m->c;
+    float vx = o->wx - c->cx, vy = o->wy - c->cy;
+    float depth = vx * c->dx + vy * c->dy;
+    o->ok = depth >= 0.15f;
+    if(!o->ok) return;
+    float inv = FOCAL / depth;
+    o->sx = 64 + (vx * -c->dy + vy * c->dx) * inv;
+    o->sy = HORIZON - (o->wz - c->camH) * inv;
+}
+
+static void emit_face(Game* g, MCtx* m, const PV* const* v, int n, float nx, float ny, float nz, float tone) {
+    if(m->nf >= MAX_FACES) return;
     float cx = 0, cy = 0, cz = 0;
     for(int k = 0; k < n; k++) {
-        float x, y, z;
-        m_world(m, P[k][0], P[k][1], P[k][2], &x, &y, &z);
-        cx += x;
-        cy += y;
-        cz += z;
-        float vx = x - c->cx, vy = y - c->cy;
-        float depth = vx * c->dx + vy * c->dy;
-        if(depth < 0.15f) return;
-        f->sx[k] = 64 + FOCAL * (vx * -c->dy + vy * c->dx) / depth;
-        f->sy[k] = HORIZON - FOCAL * (z - c->camH) / depth;
+        if(!v[k]->ok) return;
+        cx += v[k]->wx;
+        cy += v[k]->wy;
+        cz += v[k]->wz;
     }
-    cx /= n;
-    cy /= n;
-    cz /= n;
+    float inv_n = 1.0f / n;
+    cx *= inv_n;
+    cy *= inv_n;
+    cz *= inv_n;
     if(m->clip && cz < -0.01f) return; // under water
     if(m->pitch != 0) {
-        float c = cosf(m->pitch), s = sinf(m->pitch);
-        float y = ny * c + nz * s;
-        nz = nz * c - ny * s;
+        float y = ny * m->pc + nz * m->ps;
+        nz = nz * m->pc - ny * m->ps;
         ny = y;
     }
+    const Cam* c = m->c;
     float wnx = m->rx * nx + m->fx * ny, wny = m->ry * nx + m->fy * ny, wnz = nz;
     float vx = cx - c->cx, vy = cy - c->cy, vz = cz - c->camH;
     if(wnx * vx + wny * vy + wnz * vz >= 0) return; // facing away
+    Face* f = &g->faces[m->nf];
+    for(int k = 0; k < n; k++) {
+        f->sx[k] = v[k]->sx;
+        f->sy[k] = v[k]->sy;
+    }
     f->n = n;
     f->depth = vx * c->dx + vy * c->dy;
     const float lx = -0.36f, ly = -0.48f, lz = 0.80f;
@@ -2659,6 +2774,20 @@ static void emit_poly(Game* g, MCtx* m, float P[][3], int n, float nx, float ny,
     if(lam < 0) lam = 0;
     f->light = tone * (0.5f + 0.5f * lam);
     m->nf++;
+}
+
+// cos/sin rings for 4, 6 and 8 sided segments (built once)
+static float RING_C[9][MAX_FV], RING_S[9][MAX_FV];
+static bool ring_ready = false;
+
+static void ring_init(void) {
+    for(int n = 4; n <= 8; n += 2)
+        for(int i = 0; i < n; i++) {
+            float ang = 2 * PI_F * i / n + PI_F / n;
+            RING_C[n][i] = cosf(ang);
+            RING_S[n][i] = sinf(ang);
+        }
+    ring_ready = true;
 }
 
 // tapered n-gon prism from p0 (radii a) to p1 (radii b); axis lies in the Y-Z plane
@@ -2674,45 +2803,44 @@ static void seg(
     int n,
     float tone,
     bool caps) {
+    if(!ring_ready) ring_init();
+    if(g_lod < 2 && n > 4) n = (g_lod == 0 || n <= 6) ? 4 : 6;
+    if(n != 4 && n != 6 && n != 8) n = 4;
     float ax = p1[0] - p0[0], ay = p1[1] - p0[1], az = p1[2] - p0[2];
     float len = sqrtf(ax * ax + ay * ay + az * az);
     if(len < 1e-4f) return;
-    ax /= len;
-    ay /= len;
-    az /= len;
+    float il = 1.0f / len;
+    ax *= il;
+    ay *= il;
+    az *= il;
     // u = lateral X, v = axis x u (points forward for an upright segment)
-    float vx = 0, vy = az, vz = -ay;
-    float bot[MAX_FV][3], top[MAX_FV][3];
-    float ca[MAX_FV], sa[MAX_FV];
+    float vy = az, vz = -ay;
+    const float* ca = RING_C[n];
+    const float* sa = RING_S[n];
+    PV bot[MAX_FV], top[MAX_FV];
     for(int i = 0; i < n; i++) {
-        float ang = 2 * PI_F * i / n + PI_F / n;
-        ca[i] = cosf(ang);
-        sa[i] = sinf(ang);
-        bot[i][0] = p0[0] + rxa * ca[i] + vx * rya * sa[i];
-        bot[i][1] = p0[1] + vy * rya * sa[i];
-        bot[i][2] = p0[2] + vz * rya * sa[i];
-        top[i][0] = p1[0] + rxb * ca[i] + vx * ryb * sa[i];
-        top[i][1] = p1[1] + vy * ryb * sa[i];
-        top[i][2] = p1[2] + vz * ryb * sa[i];
+        float pb[3] = {p0[0] + rxa * ca[i], p0[1] + vy * rya * sa[i], p0[2] + vz * rya * sa[i]};
+        float pt[3] = {p1[0] + rxb * ca[i], p1[1] + vy * ryb * sa[i], p1[2] + vz * ryb * sa[i]};
+        proj_vert(m, pb, &bot[i]);
+        proj_vert(m, pt, &top[i]);
     }
     for(int i = 0; i < n; i++) {
         int j = (i + 1) % n;
-        float q[4][3] = {
-            {bot[i][0], bot[i][1], bot[i][2]},
-            {bot[j][0], bot[j][1], bot[j][2]},
-            {top[j][0], top[j][1], top[j][2]},
-            {top[i][0], top[i][1], top[i][2]}};
+        const PV* q[4] = {&bot[i], &bot[j], &top[j], &top[i]};
         float cm = (ca[i] + ca[j]) * 0.5f, sm = (sa[i] + sa[j]) * 0.5f;
         float nx = cm, ny = vy * sm, nz = vz * sm;
-        float nl = sqrtf(nx * nx + ny * ny + nz * nz) + 1e-6f;
-        emit_poly(g, m, q, 4, nx / nl, ny / nl, nz / nl, tone);
+        float nl = 1.0f / (sqrtf(nx * nx + ny * ny + nz * nz) + 1e-6f);
+        emit_face(g, m, q, 4, nx * nl, ny * nl, nz * nl, tone);
     }
     if(caps) {
-        emit_poly(g, m, top, n, ax, ay, az, tone);
-        float rb[MAX_FV][3];
-        for(int i = 0; i < n; i++)
-            for(int k = 0; k < 3; k++) rb[i][k] = bot[n - 1 - i][k];
-        emit_poly(g, m, rb, n, -ax, -ay, -az, tone);
+        const PV* tq[MAX_FV];
+        const PV* bq[MAX_FV];
+        for(int i = 0; i < n; i++) {
+            tq[i] = &top[i];
+            bq[i] = &bot[n - 1 - i];
+        }
+        emit_face(g, m, tq, n, ax, ay, az, tone);
+        emit_face(g, m, bq, n, -ax, -ay, -az, tone);
     }
 }
 
@@ -2912,54 +3040,67 @@ static void build_person(Game* g, MCtx* m, const Pose* P, const Look* L) {
 
 static void fill_poly(Game* g, const Face* f, bool to_mask, int* bb) {
     float minx = f->sx[0], maxx = minx, miny = f->sy[0], maxy = miny;
-    for(int i = 1; i < f->n; i++) {
+    int n = f->n;
+    for(int i = 1; i < n; i++) {
         minx = fminf(minx, f->sx[i]);
         maxx = fmaxf(maxx, f->sx[i]);
         miny = fminf(miny, f->sy[i]);
         maxy = fmaxf(maxy, f->sy[i]);
     }
-    int x0 = (int)floorf(minx), x1 = (int)ceilf(maxx), y0 = (int)floorf(miny), y1 = (int)ceilf(maxy);
+    int x0 = ffloor(minx), x1 = ffloor(maxx) + 1, y0 = ffloor(miny), y1 = ffloor(maxy) + 1;
     if(x0 < 0) x0 = 0;
     if(y0 < 0) y0 = 0;
     if(x1 > SCR_W - 1) x1 = SCR_W - 1;
     if(y1 > SCR_H - 1) y1 = SCR_H - 1;
+    if(x0 > x1 || y0 > y1) return;
     float area = 0;
-    for(int i = 0; i < f->n; i++) {
-        int j = (i + 1) % f->n;
+    for(int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
         area += f->sx[i] * f->sy[j] - f->sx[j] * f->sy[i];
     }
     if(fabsf(area) < 0.01f) return;
     float sgn = area > 0 ? 1.0f : -1.0f;
+    // edge functions e(x,y) = A*x + B*y + C, stepped incrementally
+    float A[MAX_FV], B[MAX_FV], C[MAX_FV];
+    for(int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        float ex = f->sx[j] - f->sx[i], ey = f->sy[j] - f->sy[i];
+        A[i] = -ey * sgn;
+        B[i] = ex * sgn;
+        C[i] = (-ex * f->sy[i] + ey * f->sx[i]) * sgn + 0.05f;
+    }
+    int lt = (int)(f->light * 16.0f + 0.5f); // black when bayer < lt fails
+    float depth = f->depth;
     for(int y = y0; y <= y1; y++) {
         float py = y + 0.5f;
+        float e[MAX_FV];
+        for(int i = 0; i < n; i++) e[i] = A[i] * (x0 + 0.5f) + B[i] * py + C[i];
+        uint8_t* row = &g->fb[y * (SCR_W / 8)];
+        uint8_t* mrow = &g->mask[y * (SCR_W / 8)];
+        const uint8_t* bay = BAYER[y & 3];
         for(int x = x0; x <= x1; x++) {
-            if(f->depth >= g->zbuf[x]) continue;
-            float px = x + 0.5f;
             bool in = true;
-            for(int i = 0; i < f->n && in; i++) {
-                int j = (i + 1) % f->n;
-                float e = (f->sx[j] - f->sx[i]) * (py - f->sy[i]) - (f->sy[j] - f->sy[i]) * (px - f->sx[i]);
-                if(e * sgn < -0.05f) in = false;
+            for(int i = 0; i < n; i++) {
+                if(e[i] < 0) in = false;
+                e[i] += A[i];
             }
-            if(!in) continue;
+            if(!in || depth >= g->zbuf[x]) continue;
+            uint8_t bit = (uint8_t)(1u << (x & 7));
+            if(lt <= bay[x & 3])
+                row[x >> 3] |= bit;
+            else
+                row[x >> 3] &= (uint8_t)~bit;
             if(to_mask) {
-                g->mask[y * (SCR_W / 8) + (x >> 3)] |= (uint8_t)(1u << (x & 7));
+                mrow[x >> 3] |= bit;
                 if(x < bb[0]) bb[0] = x;
                 if(x > bb[1]) bb[1] = x;
                 if(y < bb[2]) bb[2] = y;
                 if(y > bb[3]) bb[3] = y;
-            } else {
-                float th = (BAYER[y & 3][x & 3] + 0.5f) / 16.0f;
-                fbp(g, x, y, f->light <= th);
             }
         }
     }
 }
 
-static inline bool mask_at(Game* g, int x, int y) {
-    if(x < 0 || y < 0 || x >= SCR_W || y >= SCR_H) return false;
-    return g->mask[y * (SCR_W / 8) + (x >> 3)] & (1u << (x & 7));
-}
 
 // draw Kai standing at world (wx,wy) facing ang
 static void draw_faces(Game* g, int nf);
@@ -2974,7 +3115,8 @@ static void render_person(
     const Pose* P,
     float pitch,
     const Look* L) {
-    MCtx m = {c, wx, wy, wz, cosf(ang), sinf(ang), -sinf(ang), cosf(ang), 0, L->sc, pitch, P->swim};
+    float ca = cosf(ang), sa = sinf(ang);
+    MCtx m = {c, wx, wy, wz, ca, sa, -sa, ca, 0, L->sc, pitch, P->swim, cosf(pitch), sinf(pitch)};
     build_person(g, &m, P, L);
     draw_faces(g, m.nf);
 }
@@ -2990,26 +3132,45 @@ static void draw_faces(Game* g, int nf) {
         }
         g->faces[j + 1] = k;
     }
-    // silhouette mask -> white halo + black outline, then shaded body
+    // shaded body + silhouette mask in one pass, then outline/halo around it
+    // (the outline only touches pixels outside the mask, so order is free)
     memset(g->mask, 0, sizeof(g->mask));
     int bb[4] = {SCR_W, -1, SCR_H, -1};
     for(int i = 0; i < nf; i++) fill_poly(g, &g->faces[i], true, bb);
     if(bb[1] < 0) return;
-    for(int y = bb[2] - 2; y <= bb[3] + 2; y++)
-        for(int x = bb[0] - 2; x <= bb[1] + 2; x++) {
-            if(mask_at(g, x, y)) continue;
-            bool n1 = mask_at(g, x - 1, y) || mask_at(g, x + 1, y) || mask_at(g, x, y - 1) ||
-                      mask_at(g, x, y + 1);
-            if(n1) {
-                fbp(g, x, y, true);
-                continue;
+    // 1px black outline + 1px white halo, computed 128 pixels at a time
+    // (a row is two 64-bit words, bit i = pixel i)
+    int ya = bb[2] - 2 < 0 ? 0 : bb[2] - 2, yb = bb[3] + 2 > SCR_H - 1 ? SCR_H - 1 : bb[3] + 2;
+    for(int y = ya; y <= yb; y++) {
+        uint64_t m[5][2];
+        for(int k = 0; k < 5; k++) {
+            int yy = y + k - 2;
+            if(yy < 0 || yy >= SCR_H) {
+                m[k][0] = m[k][1] = 0;
+            } else {
+                memcpy(&m[k][0], &g->mask[yy * 16], 8);
+                memcpy(&m[k][1], &g->mask[yy * 16 + 8], 8);
             }
-            bool n2 = mask_at(g, x - 2, y) || mask_at(g, x + 2, y) || mask_at(g, x, y - 2) ||
-                      mask_at(g, x, y + 2) || mask_at(g, x - 1, y - 1) || mask_at(g, x + 1, y - 1) ||
-                      mask_at(g, x - 1, y + 1) || mask_at(g, x + 1, y + 1);
-            if(n2) fbp(g, x, y, false);
         }
-    for(int i = 0; i < nf; i++) fill_poly(g, &g->faces[i], false, NULL);
+#define SHL(a, n) ((a)[0] << (n)), (((a)[1] << (n)) | ((a)[0] >> (64 - (n))))
+#define SHR(a, n) (((a)[0] >> (n)) | ((a)[1] << (64 - (n)))), ((a)[1] >> (n))
+        uint64_t l1[2] = {SHL(m[2], 1)}, r1[2] = {SHR(m[2], 1)};
+        uint64_t l2[2] = {SHL(m[2], 2)}, r2[2] = {SHR(m[2], 2)};
+        uint64_t ul[2] = {SHL(m[1], 1)}, ur[2] = {SHR(m[1], 1)};
+        uint64_t dl[2] = {SHL(m[3], 1)}, dr[2] = {SHR(m[3], 1)};
+#undef SHL
+#undef SHR
+        for(int w = 0; w < 2; w++) {
+            uint64_t me = m[2][w];
+            uint64_t d1 = me | l1[w] | r1[w] | m[1][w] | m[3][w];
+            uint64_t d2 = d1 | l2[w] | r2[w] | m[0][w] | m[4][w] | ul[w] | ur[w] | dl[w] | dr[w];
+            uint64_t outline = d1 & ~me, halo = d2 & ~d1;
+            uint64_t row;
+            memcpy(&row, &g->fb[y * 16 + w * 8], 8);
+            row = (row | outline) & ~halo;
+            memcpy(&g->fb[y * 16 + w * 8], &row, 8);
+        }
+    }
 }
 
 
@@ -3042,7 +3203,7 @@ static void build_gator(Game* g, MCtx* m, float ph) {
 
 static void render_gator(Game* g, const Cam* c, const Gator* a) {
     bool water = tile_at(g, (int)a->x, (int)a->y) == T_WATER;
-    MCtx m = {c, a->x, a->y, water ? -0.05f : 0.0f, cosf(a->ang), sinf(a->ang), -sinf(a->ang), cosf(a->ang), 0, 1.0f, 0, water};
+    MCtx m = {c, a->x, a->y, water ? -0.05f : 0.0f, cosf(a->ang), sinf(a->ang), -sinf(a->ang), cosf(a->ang), 0, 1.0f, 0, water, 1.0f, 0.0f};
     build_gator(g, &m, a->ph);
     draw_faces(g, m.nf);
 }
@@ -3141,14 +3302,14 @@ static void render_play(Game* g) {
     Cam c;
     bool air = g->pz > 0 && g->in_car;
     float ang = air ? g->va : (g->in_car ? g->pa : g->cam_a);
-    float back = g->in_car ? (g->veh == V_BIKE ? 1.8f : 2.0f) : 2.2f;
+    float back = g->in_car ? (g->veh == V_BIKE ? 1.8f : 2.0f) : 2.8f;
     float camH;
     if(g->in_car)
         camH = 0.75f + g->pz;
     else if(g->swimming)
-        camH = 0.5f;
+        camH = 0.55f;
     else
-        camH = 0.72f + g->pz * 0.6f;
+        camH = 0.8f + g->pz * 0.6f;
     make_cam(g, &c, g->px / TILE, g->py / TILE, ang, back, camH);
     render_scene(g, &c, false);
     render_gators(g, &c);
@@ -3664,8 +3825,6 @@ static void draw_help(Canvas* c, Game* g) {
 
 
 static void draw_lang(Canvas* c, Game* g) {
-    render_title(g);
-    canvas_draw_xbm(c, 0, 0, SCR_W, SCR_H, g->fb);
     canvas_set_color(c, ColorWhite);
     box(c, 20, 10, 88, 46);
     canvas_set_color(c, ColorBlack);
@@ -3685,8 +3844,6 @@ static void draw_lang(Canvas* c, Game* g) {
 }
 
 static void draw_title(Canvas* c, Game* g) {
-    render_title(g);
-    canvas_draw_xbm(c, 0, 0, SCR_W, SCR_H, g->fb);
     canvas_set_color(c, ColorWhite);
     box(c, 0, 0, SCR_W, 19);
     canvas_set_color(c, ColorBlack);
@@ -3759,6 +3916,12 @@ static void draw_pause(Canvas* c, Game* g) {
     txt_aligned(c, 64, 11, AlignCenter, AlignCenter, TR("PAUSED", "ПАУЗА"));
     hline(c, 27, 100, 16);
     draw_menu_list(c, PAUSE_ITEMS, 5, g->menu_sel, 27, 26, 74, false);
+    char b[24];
+    snprintf(b, sizeof(b), "%u FPS  Q%u", g->fps, g_lod);
+    canvas_set_color(c, ColorWhite);
+    box(c, 0, 55, txt_width(c, b) + 3, 9);
+    canvas_set_color(c, ColorBlack);
+    txt_draw(c, 1, 63, b);
 }
 
 static void draw_dead(Canvas* c, Game* g) {
@@ -3779,23 +3942,15 @@ static void draw_cb(Canvas* c, void* ctx) {
     if(furi_mutex_acquire(g->mutex, 25) != FuriStatusOk) return;
     canvas_clear(c);
     canvas_set_color(c, ColorBlack);
+    // the 3D frame was rendered by the main loop; just show it
+    if(g->state != ST_HELP) canvas_draw_xbm(c, 0, 0, SCR_W, SCR_H, g->front);
     switch(g->state) {
     case ST_TITLE: draw_title(c, g); break;
     case ST_HELP: draw_help(c, g); break;
     case ST_LANG: draw_lang(c, g); break;
-    case ST_CUT:
-        render_cut(g);
-        canvas_draw_xbm(c, 0, 0, SCR_W, SCR_H, g->fb);
-        draw_cut_ui(c, g);
-        break;
-    case ST_MAP:
-        render_fullmap(g);
-        canvas_draw_xbm(c, 0, 0, SCR_W, SCR_H, g->fb);
-        draw_map_ui(c, g);
-        break;
+    case ST_CUT: draw_cut_ui(c, g); break;
+    case ST_MAP: draw_map_ui(c, g); break;
     default:
-        render_play(g);
-        canvas_draw_xbm(c, 0, 0, SCR_W, SCR_H, g->fb);
         draw_hud(c, g);
         if(g->wheel_open) draw_wheel(c, g);
         if(g->state == ST_PAUSE) draw_pause(c, g);
@@ -3803,6 +3958,37 @@ static void draw_cb(Canvas* c, void* ctx) {
         break;
     }
     furi_mutex_release(g->mutex);
+}
+
+
+// main-thread renderer: draws the current state into the back buffer
+static void render_frame(Game* g) {
+    switch(g->state) {
+    case ST_TITLE:
+    case ST_LANG: render_title(g); break;
+    case ST_HELP: break;
+    case ST_CUT: render_cut(g); break;
+    case ST_MAP: render_fullmap(g); break;
+    default: render_play(g); break;
+    }
+}
+
+// render between the last two logic steps (alpha 0..1) for smooth 60 fps
+static void render_interp(Game* g, float alpha, float ppx, float ppy, float ppa, float pca, float ppz) {
+    float cx = g->px, cy = g->py, ca = g->pa, cc = g->cam_a, cz = g->pz;
+    if(alpha < 1.0f && distf(ppx, ppy, cx, cy) < 24) {
+        g->px = ppx + (cx - ppx) * alpha;
+        g->py = ppy + (cy - ppy) * alpha;
+        g->pa = wrapf(ppa + wrapf(ca - ppa) * alpha);
+        g->cam_a = wrapf(pca + wrapf(cc - pca) * alpha);
+        g->pz = ppz + (cz - ppz) * alpha;
+    }
+    render_frame(g);
+    g->px = cx;
+    g->py = cy;
+    g->pa = ca;
+    g->cam_a = cc;
+    g->pz = cz;
 }
 
 // ---------------------------------------------------------------- input / main
@@ -4017,22 +4203,68 @@ int32_t street_chaos_app(void* p) {
     gui_add_view_port(gui, vp, GuiLayerFullscreen);
 
     FuriTimer* timer = furi_timer_alloc(timer_cb, FuriTimerTypePeriodic, q);
-    furi_timer_start(timer, furi_kernel_get_tick_frequency() / FPS);
+    furi_timer_start(timer, furi_kernel_get_tick_frequency() / (FPS * 2)); // 60 Hz frames
 
     Event e;
+    bool half = false; // logic runs on every other frame (30 Hz)
+    float ppx = g->px, ppy = g->py, ppa = g->pa, pca = g->cam_a, ppz = g->pz;
+    uint32_t sec_t0 = furi_get_tick(), frames = 0, ms_sum = 0;
     while(!g->want_exit) {
         if(furi_message_queue_get(q, &e, FuriWaitForever) != FuriStatusOk) continue;
+        bool render = false;
+        float alpha = 1.0f;
         furi_mutex_acquire(g->mutex, FuriWaitForever);
         if(e.type == EvKey) {
             handle_key(g, &e.input);
-        } else if(g->state == ST_TITLE || g->state == ST_LANG || g->state == ST_HELP) {
-            g->tick++;
-            g->pa = wrapf(g->pa + 0.01f);
         } else {
-            game_tick(g);
+            half = !half;
+            if(half) {
+                ppx = g->px;
+                ppy = g->py;
+                ppa = g->pa;
+                pca = g->cam_a;
+                ppz = g->pz;
+                if(g->state == ST_TITLE || g->state == ST_LANG || g->state == ST_HELP) {
+                    g->tick++;
+                    g->pa = wrapf(g->pa + 0.01f);
+                } else {
+                    game_tick(g);
+                }
+                alpha = 0.5f;
+            }
+            // skip the frame if more ticks are already waiting (we are late)
+            render = furi_message_queue_get_count(q) == 0;
         }
         furi_mutex_release(g->mutex);
-        if(e.type == EvTick) view_port_update(vp);
+        if(!render) continue;
+
+        // render outside the lock: only this thread changes the game state
+        uint32_t t0 = furi_get_tick();
+        bool interp = g->state == ST_PLAY || g->state == ST_DEAD;
+        if(interp)
+            render_interp(g, alpha, ppx, ppy, ppa, pca, ppz);
+        else
+            render_frame(g);
+        uint32_t dt = furi_get_tick() - t0;
+        furi_mutex_acquire(g->mutex, FuriWaitForever);
+        memcpy(g->front, g->fb, sizeof(g->front));
+        furi_mutex_release(g->mutex);
+        view_port_update(vp);
+        frames++;
+        ms_sum += dt;
+
+        uint32_t now = furi_get_tick();
+        if(now - sec_t0 >= 1000) {
+            uint32_t avg = frames ? ms_sum / frames : 0;
+            g->fps = frames;
+            g->frame_ms = avg > 255 ? 255 : avg;
+            // adapt detail to keep the frame rate up
+            if(avg > 13 && g_lod > 0) g_lod--;
+            else if(avg < 7 && g_lod < 2) g_lod++;
+            frames = 0;
+            ms_sum = 0;
+            sec_t0 = now;
+        }
     }
 
     furi_timer_stop(timer);
