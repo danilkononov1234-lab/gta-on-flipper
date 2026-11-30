@@ -2371,6 +2371,7 @@ static void render_walls(Game* g, const Cam* c) {
         uint8_t* col = &g->fb[x >> 3];
         uint8_t bit = (uint8_t)(1u << (x & 7));
         ColU ku;
+        memset(&ku, 0, sizeof(ku));
         if(hit == T_BUILD) col_u(wu, &ku);
         bool far = dist > 11;
         float dz = dist / FOCAL;
