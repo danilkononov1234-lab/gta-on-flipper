@@ -7,6 +7,7 @@
 #include <gui/gui.h>
 #include <input/input.h>
 #include <notification/notification_messages.h>
+#include <storage/storage.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -41,7 +42,7 @@ enum { T_ROAD, T_BUILD, T_PARK, T_WATER, T_SPRAY, T_ROCK, T_DIRT, T_RAMP, T_SAND
 enum { R_CITY, R_HILLS, R_STUNT, R_DOWNTOWN, R_BEACH, R_SUBURB, R_SWAMP, R_KEYS };
 enum { K_NONE, K_CIV, K_PARKED, K_COP, K_WRECK };
 enum { V_CAR, V_BIKE };
-enum { ST_TITLE, ST_PLAY, ST_PAUSE, ST_DEAD, ST_CUT, ST_MAP };
+enum { ST_TITLE, ST_PLAY, ST_PAUSE, ST_DEAD, ST_CUT, ST_MAP, ST_HELP };
 enum { MS_NONE, MS_DELIVER, MS_ESCAPE, MS_RAMPAGE, MS_BIKE, MS_STUNT };
 enum { WHO_NONE, WHO_KAI, WHO_LENA, WHO_SABLE };
 enum { CA_NONE, CA_START, CA_NEXT };
@@ -288,6 +289,12 @@ typedef struct {
     uint8_t weapon, wheel_sel;
     bool wheel_open;
     bool aiming; // first-person aim mode
+
+    // menus
+    uint8_t menu_sel;
+    uint8_t help_scroll;
+    uint8_t help_back; // state to return to from the controls screen
+    bool has_save;
     uint8_t hitmark_t;
     uint8_t fire_cd, muzzle_t, punch_t;
     float tr_x0, tr_y0, tr_x1, tr_y1;
@@ -575,6 +582,70 @@ static void add_wanted(Game* g, int n) {
     g->cool = 0;
 }
 
+
+// ---------------------------------------------------------------- save game (SD card)
+
+#define SAVE_PATH    APP_DATA_PATH("save.bin")
+#define SAVE_MAGIC   0x33484353u // "SCH3"
+#define SAVE_VERSION 1
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint8_t chapter;
+    uint8_t weapon;
+    int32_t money;
+    float px, py, pa;
+    int16_t hp;
+    uint16_t reserved;
+    uint32_t sum;
+} SaveData;
+
+static uint32_t save_sum(const SaveData* d) {
+    const uint8_t* b = (const uint8_t*)d;
+    uint32_t h = 2166136261u;
+    for(size_t i = 0; i < offsetof(SaveData, sum); i++) h = (h ^ b[i]) * 16777619u;
+    return h;
+}
+
+static bool save_read(SaveData* d) {
+    Storage* st = furi_record_open(RECORD_STORAGE);
+    File* f = storage_file_alloc(st);
+    bool ok = storage_file_open(f, SAVE_PATH, FSAM_READ, FSOM_OPEN_EXISTING) &&
+              storage_file_read(f, d, sizeof(*d)) == sizeof(*d);
+    storage_file_close(f);
+    storage_file_free(f);
+    furi_record_close(RECORD_STORAGE);
+    return ok && d->magic == SAVE_MAGIC && d->version == SAVE_VERSION && d->sum == save_sum(d) &&
+           d->px > 0 && d->py > 0 && d->px < MAP_W * TILE && d->py < MAP_H * TILE;
+}
+
+static bool save_game(Game* g) {
+    SaveData d;
+    memset(&d, 0, sizeof(d));
+    d.magic = SAVE_MAGIC;
+    d.version = SAVE_VERSION;
+    d.chapter = g->chapter;
+    d.weapon = g->weapon;
+    d.money = g->money;
+    d.px = g->px;
+    d.py = g->py;
+    d.pa = g->pa;
+    d.hp = g->hp > 0 ? g->hp : 100;
+    d.sum = save_sum(&d);
+    Storage* st = furi_record_open(RECORD_STORAGE);
+    File* f = storage_file_alloc(st);
+    bool ok = storage_file_open(f, SAVE_PATH, FSAM_WRITE, FSOM_CREATE_ALWAYS) &&
+              storage_file_write(f, &d, sizeof(d)) == sizeof(d);
+    storage_file_close(f);
+    storage_file_free(f);
+    furi_record_close(RECORD_STORAGE);
+    if(ok) g->has_save = true;
+    return ok;
+}
+
+static void game_reset(Game* g);
+
 static void start_scene(Game* g, const Scene* s, uint8_t after) {
     g->cs = s;
     g->cs_line = 0;
@@ -641,8 +712,10 @@ static void end_scene(Game* g) {
     g->state = ST_PLAY;
     if(g->cs_after == CA_START)
         story_start_objective(g);
-    else if(g->cs_after == CA_NEXT)
+    else if(g->cs_after == CA_NEXT) {
         g->chapter++;
+        if(save_game(g)) toast(g, "Autosaved to SD");
+    }
     g->cs = NULL;
 }
 
@@ -1579,6 +1652,25 @@ static void respawn_player(Game* g) {
     g_hor = HOR_DEFAULT;
     for(int i = 0; i < MAX_NPC; i++)
         if(g->npc[i].kind == K_COP) g->npc[i].kind = K_NONE;
+}
+
+static bool game_continue(Game* g) {
+    SaveData d;
+    if(!save_read(&d)) return false;
+    game_reset(g);
+    g->state = ST_PLAY;
+    g->cs = NULL;
+    g->chapter = d.chapter <= N_CHAPTERS ? d.chapter : N_CHAPTERS;
+    g->weapon = d.weapon < W_COUNT ? d.weapon : W_PISTOL;
+    g->money = d.money;
+    g->px = d.px;
+    g->py = d.py;
+    g->pa = wrapf(d.pa);
+    g->cam_a = g->pa;
+    g->hp = d.hp;
+    if(tile_at(g, (int)(g->px / TILE), (int)(g->py / TILE)) == T_WATER) g->swimming = true;
+    toast(g, "Game loaded");
+    return true;
 }
 
 static void game_reset(Game* g) {
@@ -3314,6 +3406,99 @@ static void draw_cut_ui(Canvas* cv, Game* g) {
     }
 }
 
+
+static const char* const HELP_LINES[] = {
+    "- ON FOOT -",
+    "Up/Down   walk / back",
+    "L/R       turn",
+    "OK        enter car,",
+    "          shoot/punch",
+    "Back      jump",
+    "hold Back weapon wheel",
+    " wheel: Up pistol",
+    "  R shotgun  L SMG",
+    "  Down fists",
+    "hold OK   aim (armed)",
+    "          else map",
+    "- FIRST PERSON AIM -",
+    "L/R       turn",
+    "Up/Down   look up/down",
+    "OK        fire",
+    "hold OK   SMG auto",
+    "Back      exit aim",
+    "- DRIVING -",
+    "Up        gas",
+    "Down      brake/reverse",
+    "L/R       steer",
+    "OK        get out",
+    "Back      pause",
+    "hold OK   map",
+    "- AIR & STUNTS -",
+    "L/R       spin",
+    "Up/Down   flip (bike)",
+    "land straight or crash",
+    "- WATER -",
+    "walk off the pier",
+    " or Back on pier: dive",
+    "Up        swim",
+    "Back      pause",
+    "- MAP / MENUS -",
+    "map: OK back, Back menu",
+    "cutscene: OK next,",
+    "          Back skip",
+    "Save in pause menu.",
+    "Autosave after chapter",
+};
+#define N_HELP (int)(sizeof(HELP_LINES) / sizeof(HELP_LINES[0]))
+#define HELP_ROWS 6
+
+static const char* const TITLE_ITEMS[] = {"CONTINUE", "NEW GAME", "CONTROLS", "QUIT"};
+static const char* const PAUSE_ITEMS[] = {"RESUME", "SAVE GAME", "MAP", "CONTROLS", "QUIT TO MENU"};
+
+static void draw_menu_list(Canvas* c, const char* const* items, int n, int sel, int x, int y, int w, bool dim0) {
+    canvas_set_font(c, FontSecondary);
+    for(int i = 0; i < n; i++) {
+        int yy = y + i * 10;
+        if(i == sel) {
+            box(c, x, yy - 8, w, 10);
+            canvas_set_color(c, ColorWhite);
+        }
+        canvas_draw_str(c, x + 4, yy, items[i]);
+        if(i == 0 && dim0) { // greyed out
+            for(int k = x + 4; k < x + w - 4; k += 2) dot(c, k, yy - 3);
+        }
+        canvas_set_color(c, ColorBlack);
+    }
+}
+
+static void draw_help(Canvas* c, Game* g) {
+    canvas_clear(c);
+    canvas_set_font(c, FontPrimary);
+    canvas_draw_str(c, 2, 9, "CONTROLS");
+    canvas_set_font(c, FontSecondary);
+    char b[12];
+    snprintf(b, sizeof(b), "%d/%d", g->help_scroll + 1, N_HELP - HELP_ROWS + 1);
+    canvas_draw_str_aligned(c, 126, 9, AlignRight, AlignBottom, b);
+    hline(c, 0, SCR_W - 1, 11);
+    for(int i = 0; i < HELP_ROWS; i++) {
+        int k = g->help_scroll + i;
+        if(k >= N_HELP) break;
+        const char* l = HELP_LINES[k];
+        if(l[0] == '-') {
+            canvas_set_font(c, FontPrimary);
+            canvas_draw_str(c, 2, 21 + i * 9, l);
+            canvas_set_font(c, FontSecondary);
+        } else {
+            canvas_draw_str(c, 2, 21 + i * 9, l);
+        }
+    }
+    // scroll bar
+    int bar_h = 50 * HELP_ROWS / N_HELP;
+    int bar_y = 13 + (50 - bar_h) * g->help_scroll / (N_HELP - HELP_ROWS);
+    box(c, 126, 13, 1, 50);
+    box(c, 125, bar_y, 3, bar_h);
+}
+
 static void draw_title(Canvas* c, Game* g) {
     render_title(g);
     canvas_draw_xbm(c, 0, 0, SCR_W, SCR_H, g->fb);
@@ -3325,13 +3510,11 @@ static void draw_title(Canvas* c, Game* g) {
     canvas_draw_str_aligned(c, 64, 7, AlignCenter, AlignCenter, "STREET CHAOS");
     canvas_set_font(c, FontSecondary);
     canvas_draw_str_aligned(c, 64, 15, AlignCenter, AlignCenter, "Neon Bay Stories");
-    if((g->tick / 15) & 1) {
-        canvas_set_color(c, ColorWhite);
-        box(c, 84, 52, 44, 12);
-        canvas_set_color(c, ColorBlack);
-        frame(c, 84, 52, 44, 12);
-        canvas_draw_str_aligned(c, 106, 61, AlignCenter, AlignBottom, "press OK");
-    }
+    canvas_set_color(c, ColorWhite);
+    box(c, 70, 22, 58, 42);
+    canvas_set_color(c, ColorBlack);
+    frame(c, 70, 22, 58, 42);
+    draw_menu_list(c, TITLE_ITEMS, 4, g->menu_sel, 71, 32, 56, !g->has_save);
 }
 
 static void draw_map_ui(Canvas* c, Game* g) {
@@ -3376,19 +3559,15 @@ static void draw_wheel(Canvas* c, Game* g) {
     canvas_draw_str_aligned(c, 64, 36, AlignCenter, AlignCenter, WEAPON_NAME[g->wheel_sel]);
 }
 
-static void draw_pause(Canvas* c) {
+static void draw_pause(Canvas* c, Game* g) {
     canvas_set_color(c, ColorWhite);
-    box(c, 6, 8, 116, 54);
+    box(c, 24, 4, 80, 60);
     canvas_set_color(c, ColorBlack);
-    frame(c, 6, 8, 116, 54);
+    frame(c, 24, 4, 80, 60);
     canvas_set_font(c, FontPrimary);
-    canvas_draw_str_aligned(c, 64, 15, AlignCenter, AlignCenter, "PAUSED");
-    canvas_set_font(c, FontSecondary);
-    canvas_draw_str(c, 9, 26, "OK: car / shoot / punch");
-    canvas_draw_str(c, 9, 34, "Back: jump  hold: guns");
-    canvas_draw_str(c, 9, 42, "hold OK: aim/map");
-    canvas_draw_str(c, 9, 50, "Air: L/R spin, U/D flip");
-    canvas_draw_str(c, 9, 59, "OK = play   Back = quit");
+    canvas_draw_str_aligned(c, 64, 11, AlignCenter, AlignCenter, "PAUSED");
+    hline(c, 25, 102, 16);
+    draw_menu_list(c, PAUSE_ITEMS, 5, g->menu_sel, 25, 26, 78, false);
 }
 
 static void draw_dead(Canvas* c, Game* g) {
@@ -3411,6 +3590,7 @@ static void draw_cb(Canvas* c, void* ctx) {
     canvas_set_color(c, ColorBlack);
     switch(g->state) {
     case ST_TITLE: draw_title(c, g); break;
+    case ST_HELP: draw_help(c, g); break;
     case ST_CUT:
         render_cut(g);
         canvas_draw_xbm(c, 0, 0, SCR_W, SCR_H, g->fb);
@@ -3426,7 +3606,7 @@ static void draw_cb(Canvas* c, void* ctx) {
         canvas_draw_xbm(c, 0, 0, SCR_W, SCR_H, g->fb);
         draw_hud(c, g);
         if(g->wheel_open) draw_wheel(c, g);
-        if(g->state == ST_PAUSE) draw_pause(c);
+        if(g->state == ST_PAUSE) draw_pause(c, g);
         if(g->state == ST_DEAD) draw_dead(c, g);
         break;
     }
@@ -3501,14 +3681,43 @@ static void handle_key(Game* g, InputEvent* in) {
         attack(g);
         return;
     }
+    // menus: Up/Down also auto-repeat
+    bool nav = in->type == InputTypeShort || in->type == InputTypeRepeat;
+    if(nav && (g->state == ST_TITLE || g->state == ST_PAUSE || g->state == ST_HELP) &&
+       (in->key == InputKeyUp || in->key == InputKeyDown)) {
+        int dir = in->key == InputKeyUp ? -1 : 1;
+        if(g->state == ST_HELP) {
+            int sc = g->help_scroll + dir;
+            if(sc >= 0 && sc <= N_HELP - HELP_ROWS) g->help_scroll = sc;
+        } else {
+            int n = g->state == ST_TITLE ? 4 : 5;
+            g->menu_sel = (g->menu_sel + n + dir) % n;
+            if(g->state == ST_TITLE && g->menu_sel == 0 && !g->has_save) g->menu_sel = dir > 0 ? 1 : 3;
+        }
+        return;
+    }
     if(in->type != InputTypeShort) return;
     switch(g->state) {
     case ST_TITLE:
         if(in->key == InputKeyOk) {
-            game_reset(g);
+            switch(g->menu_sel) {
+            case 0:
+                if(!game_continue(g)) toast(g, "No save found");
+                break;
+            case 1: game_reset(g); break;
+            case 2:
+                g->help_back = ST_TITLE;
+                g->help_scroll = 0;
+                g->state = ST_HELP;
+                break;
+            default: g->want_exit = true; break;
+            }
         } else if(in->key == InputKeyBack) {
             g->want_exit = true;
         }
+        break;
+    case ST_HELP:
+        if(in->key == InputKeyOk || in->key == InputKeyBack) g->state = g->help_back;
         break;
     case ST_PLAY:
         if(in->key == InputKeyOk) {
@@ -3516,23 +3725,45 @@ static void handle_key(Game* g, InputEvent* in) {
         } else if(in->key == InputKeyBack) {
             if(g->aiming)
                 aim_exit(g);
-            else if(g->in_car || g->swimming)
+            else if(g->in_car || g->swimming) {
                 g->state = ST_PAUSE;
-            else
+                g->menu_sel = 0;
+            } else
                 foot_jump(g);
         }
         break;
     case ST_PAUSE:
-        if(in->key == InputKeyOk)
+        if(in->key == InputKeyBack) {
             g->state = ST_PLAY;
-        else if(in->key == InputKeyBack)
-            g->want_exit = true;
+        } else if(in->key == InputKeyOk) {
+            switch(g->menu_sel) {
+            case 0: g->state = ST_PLAY; break;
+            case 1:
+                toast(g, save_game(g) ? "Saved to SD card" : "Save failed!");
+                g->state = ST_PLAY;
+                break;
+            case 2: g->state = ST_MAP; break;
+            case 3:
+                g->help_back = ST_PAUSE;
+                g->help_scroll = 0;
+                g->state = ST_HELP;
+                break;
+            default:
+                g->state = ST_TITLE;
+                g->menu_sel = g->has_save ? 0 : 1;
+                g->px = tile_c(26);
+                g->py = tile_c(25);
+                break;
+            }
+        }
         break;
     case ST_MAP:
         if(in->key == InputKeyOk)
             g->state = ST_PLAY;
-        else if(in->key == InputKeyBack)
+        else if(in->key == InputKeyBack) {
             g->state = ST_PAUSE;
+            g->menu_sel = 0;
+        }
         break;
     case ST_CUT:
         if(in->key == InputKeyOk)
@@ -3559,6 +3790,11 @@ int32_t street_chaos_app(void* p) {
     FuriMessageQueue* q = furi_message_queue_alloc(16, sizeof(Event));
     g->mutex = furi_mutex_alloc(FuriMutexTypeNormal);
     g->notif = furi_record_open(RECORD_NOTIFICATION);
+    {
+        SaveData d;
+        g->has_save = save_read(&d);
+        g->menu_sel = g->has_save ? 0 : 1;
+    }
 
     ViewPort* vp = view_port_alloc();
     view_port_draw_callback_set(vp, draw_cb, g);
