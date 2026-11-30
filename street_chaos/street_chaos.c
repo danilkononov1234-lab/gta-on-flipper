@@ -178,14 +178,16 @@ typedef struct {
 } Cam;
 
 // one projected face of the 3D hero model
+#define MAX_FV 8
 typedef struct {
-    float sx[4], sy[4];
+    float sx[MAX_FV], sy[MAX_FV];
+    uint8_t n;
     float depth;
     float light; // 0 black .. 1 white
 } Face;
 
 #define MAX_SPR   48
-#define MAX_FACES 80
+#define MAX_FACES 128
 
 typedef enum { EvTick, EvKey } EvType;
 typedef struct {
@@ -257,6 +259,7 @@ typedef struct {
     float zbuf[SCR_W];
     Spr spr[MAX_SPR];
     Face faces[MAX_FACES];
+    uint8_t mask[SCR_W * SCR_H / 8]; // hero silhouette
     float cam_a;   // camera yaw, lags behind the hero for a 3D feel
     float walk_ph; // walk cycle phase
 } Game;
@@ -1882,86 +1885,190 @@ static void render_scene(Game* g, const Cam* c, bool cut) {
 
 
 // ---------------------------------------------------------------- 3D hero model
-// Kai is built from boxes (local X right, Y forward, Z up, tile units),
-// transformed, back-face culled, depth sorted, lit and dither-filled.
-
-enum { SW_NONE, SW_LLEG, SW_RLEG, SW_LARM, SW_RARM };
-
-typedef struct {
-    float px, py, pz; // pivot
-    float cx, cy, cz; // center relative to pivot
-    float hx, hy, hz; // half sizes
-    float tone;       // 0 black .. 1 white
-    uint8_t swing;
-} Part;
-
-static const Part KAI_MODEL[] = {
-    // legs (jeans) and shoes
-    {-0.055f, 0, 0.40f, 0, 0, -0.19f, 0.045f, 0.05f, 0.19f, 0.70f, SW_LLEG},
-    {0.055f, 0, 0.40f, 0, 0, -0.19f, 0.045f, 0.05f, 0.19f, 0.70f, SW_RLEG},
-    {-0.055f, 0, 0.40f, 0, 0.03f, -0.375f, 0.05f, 0.08f, 0.025f, 0.05f, SW_LLEG},
-    {0.055f, 0, 0.40f, 0, 0.03f, -0.375f, 0.05f, 0.08f, 0.025f, 0.05f, SW_RLEG},
-    // torso: leather jacket, white tee showing in front
-    {0, 0, 0.40f, 0, 0, 0.15f, 0.13f, 0.07f, 0.15f, 0.45f, SW_NONE},
-    {0, 0, 0.40f, 0, 0.072f, 0.15f, 0.045f, 0.004f, 0.13f, 1.0f, SW_NONE},
-    // arms + hands
-    {-0.165f, 0, 0.68f, 0, 0, -0.13f, 0.035f, 0.04f, 0.13f, 0.45f, SW_LARM},
-    {0.165f, 0, 0.68f, 0, 0, -0.13f, 0.035f, 0.04f, 0.13f, 0.45f, SW_RARM},
-    {-0.165f, 0, 0.68f, 0, 0, -0.29f, 0.03f, 0.03f, 0.03f, 1.0f, SW_LARM},
-    {0.165f, 0, 0.68f, 0, 0, -0.29f, 0.03f, 0.03f, 0.03f, 1.0f, SW_RARM},
-    // belt
-    {0, 0, 0.40f, 0, 0, 0.01f, 0.132f, 0.072f, 0.02f, 0.0f, SW_NONE},
-    // head (stylized, slightly big so it reads on 128x64), hair, eyes, mouth
-    {0, 0, 0.70f, 0, 0, 0.09f, 0.085f, 0.085f, 0.09f, 1.0f, SW_NONE},
-    {0, 0, 0.70f, 0, -0.015f, 0.16f, 0.09f, 0.08f, 0.035f, 0.05f, SW_NONE},
-    {0, 0, 0.70f, 0, -0.07f, 0.10f, 0.088f, 0.025f, 0.075f, 0.05f, SW_NONE},
-    {0, 0, 0.70f, -0.035f, 0.087f, 0.11f, 0.014f, 0.003f, 0.012f, 0.0f, SW_NONE},
-    {0, 0, 0.70f, 0.035f, 0.087f, 0.11f, 0.014f, 0.003f, 0.012f, 0.0f, SW_NONE},
-    {0, 0, 0.70f, 0, 0.087f, 0.045f, 0.025f, 0.003f, 0.006f, 0.0f, SW_NONE},
-};
-#define N_PARTS (int)(sizeof(KAI_MODEL) / sizeof(KAI_MODEL[0]))
-
-static const int8_t BOX_FACES[6][5][3] = {
-    // normal, then 4 corners
-    {{1, 0, 0}, {1, -1, -1}, {1, 1, -1}, {1, 1, 1}, {1, -1, 1}},
-    {{-1, 0, 0}, {-1, -1, -1}, {-1, -1, 1}, {-1, 1, 1}, {-1, 1, -1}},
-    {{0, 1, 0}, {-1, 1, -1}, {-1, 1, 1}, {1, 1, 1}, {1, 1, -1}},
-    {{0, -1, 0}, {-1, -1, -1}, {1, -1, -1}, {1, -1, 1}, {-1, -1, 1}},
-    {{0, 0, 1}, {-1, -1, 1}, {1, -1, 1}, {1, 1, 1}, {-1, 1, 1}},
-    {{0, 0, -1}, {-1, -1, -1}, {-1, 1, -1}, {1, 1, -1}, {1, -1, -1}},
-};
+// Kai is built from tapered polygonal segments (local X right, Y forward,
+// Z up, tile units) with jointed knees and elbows. Faces are transformed,
+// back-face culled, depth sorted, lit and dithered; a silhouette mask gives
+// him a clean outline against the busy city.
 
 static const uint8_t BAYER[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
 
-static void fb_line(Game* g, float x0f, float y0f, float x1f, float y1f, float depth) {
-    int x0 = (int)lroundf(x0f), y0 = (int)lroundf(y0f), x1 = (int)lroundf(x1f), y1 = (int)lroundf(y1f);
-    int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
-    int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
-    int err = dx + dy;
-    for(int i = 0; i < 200; i++) {
-        if(x0 >= 0 && x0 < SCR_W && depth < g->zbuf[x0]) fbp(g, x0, y0, true);
-        if(x0 == x1 && y0 == y1) break;
-        int e2 = 2 * err;
-        if(e2 >= dy) {
-            err += dy;
-            x0 += sx;
-        }
-        if(e2 <= dx) {
-            err += dx;
-            y0 += sy;
-        }
+typedef struct {
+    const Cam* c;
+    float wx, wy, wz;
+    float fx, fy, rx, ry;
+    int nf;
+} MCtx;
+
+static void m_world(const MCtx* m, float X, float Y, float Z, float* ox, float* oy, float* oz) {
+    *ox = m->wx + m->rx * X + m->fx * Y;
+    *oy = m->wy + m->ry * X + m->fy * Y;
+    *oz = m->wz + Z;
+}
+
+static void emit_poly(Game* g, MCtx* m, float P[][3], int n, float nx, float ny, float nz, float tone) {
+    if(m->nf >= MAX_FACES || n > MAX_FV) return;
+    Face* f = &g->faces[m->nf];
+    const Cam* c = m->c;
+    float cx = 0, cy = 0, cz = 0;
+    for(int k = 0; k < n; k++) {
+        float x, y, z;
+        m_world(m, P[k][0], P[k][1], P[k][2], &x, &y, &z);
+        cx += x;
+        cy += y;
+        cz += z;
+        float vx = x - c->cx, vy = y - c->cy;
+        float depth = vx * c->dx + vy * c->dy;
+        if(depth < 0.15f) return;
+        f->sx[k] = 64 + FOCAL * (vx * -c->dy + vy * c->dx) / depth;
+        f->sy[k] = HORIZON - FOCAL * (z - c->camH) / depth;
+    }
+    cx /= n;
+    cy /= n;
+    cz /= n;
+    float wnx = m->rx * nx + m->fx * ny, wny = m->ry * nx + m->fy * ny, wnz = nz;
+    float vx = cx - c->cx, vy = cy - c->cy, vz = cz - c->camH;
+    if(wnx * vx + wny * vy + wnz * vz >= 0) return; // facing away
+    f->n = n;
+    f->depth = vx * c->dx + vy * c->dy;
+    const float lx = -0.36f, ly = -0.48f, lz = 0.80f;
+    float lam = wnx * lx + wny * ly + wnz * lz;
+    if(lam < 0) lam = 0;
+    f->light = tone * (0.5f + 0.5f * lam);
+    m->nf++;
+}
+
+// tapered n-gon prism from p0 (radii a) to p1 (radii b); axis lies in the Y-Z plane
+static void seg(
+    Game* g,
+    MCtx* m,
+    const float* p0,
+    const float* p1,
+    float rxa,
+    float rya,
+    float rxb,
+    float ryb,
+    int n,
+    float tone,
+    bool caps) {
+    float ax = p1[0] - p0[0], ay = p1[1] - p0[1], az = p1[2] - p0[2];
+    float len = sqrtf(ax * ax + ay * ay + az * az);
+    if(len < 1e-4f) return;
+    ax /= len;
+    ay /= len;
+    az /= len;
+    // u = lateral X, v = axis x u (points forward for an upright segment)
+    float vx = 0, vy = az, vz = -ay;
+    float bot[MAX_FV][3], top[MAX_FV][3];
+    float ca[MAX_FV], sa[MAX_FV];
+    for(int i = 0; i < n; i++) {
+        float ang = 2 * PI_F * i / n + PI_F / n;
+        ca[i] = cosf(ang);
+        sa[i] = sinf(ang);
+        bot[i][0] = p0[0] + rxa * ca[i] + vx * rya * sa[i];
+        bot[i][1] = p0[1] + vy * rya * sa[i];
+        bot[i][2] = p0[2] + vz * rya * sa[i];
+        top[i][0] = p1[0] + rxb * ca[i] + vx * ryb * sa[i];
+        top[i][1] = p1[1] + vy * ryb * sa[i];
+        top[i][2] = p1[2] + vz * ryb * sa[i];
+    }
+    for(int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        float q[4][3] = {
+            {bot[i][0], bot[i][1], bot[i][2]},
+            {bot[j][0], bot[j][1], bot[j][2]},
+            {top[j][0], top[j][1], top[j][2]},
+            {top[i][0], top[i][1], top[i][2]}};
+        float cm = (ca[i] + ca[j]) * 0.5f, sm = (sa[i] + sa[j]) * 0.5f;
+        float nx = cm, ny = vy * sm, nz = vz * sm;
+        float nl = sqrtf(nx * nx + ny * ny + nz * nz) + 1e-6f;
+        emit_poly(g, m, q, 4, nx / nl, ny / nl, nz / nl, tone);
+    }
+    if(caps) {
+        emit_poly(g, m, top, n, ax, ay, az, tone);
+        float rb[MAX_FV][3];
+        for(int i = 0; i < n; i++)
+            for(int k = 0; k < 3; k++) rb[i][k] = bot[n - 1 - i][k];
+        emit_poly(g, m, rb, n, -ax, -ay, -az, tone);
     }
 }
 
-static void fill_face(Game* g, const Face* f, int ox, int oy, int force) {
-    Face o = *f;
-    for(int i = 0; i < 4; i++) {
-        o.sx[i] += ox;
-        o.sy[i] += oy;
+static void limb_dir(float th, float* d) {
+    d[0] = 0;
+    d[1] = sinf(th);
+    d[2] = -cosf(th);
+}
+
+static void add3(float* o, const float* a, const float* d, float l) {
+    o[0] = a[0] + d[0] * l;
+    o[1] = a[1] + d[1] * l;
+    o[2] = a[2] + d[2] * l;
+}
+
+static void build_kai(Game* g, MCtx* m, float ph, bool moving) {
+    const float JACKET = 0.2f, JEANS = 0.55f, SKIN = 1.0f, DARK = 0.03f;
+    float sw = moving ? sinf(ph) : 0;
+    float d[3], k[3], a[3], t[3];
+    // legs with knees
+    for(int side = -1; side <= 1; side += 2) {
+        float s = side < 0 ? sw : -sw;
+        float th = 0.5f * s;
+        float bend = moving ? fmaxf(0, -s) * 0.9f : 0.05f;
+        float hip[3] = {side * 0.06f, 0, 0.47f};
+        limb_dir(th, d);
+        add3(k, hip, d, 0.23f);
+        seg(g, m, hip, k, 0.055f, 0.06f, 0.045f, 0.048f, 6, JEANS, false);
+        limb_dir(th - bend, d);
+        add3(a, k, d, 0.22f);
+        seg(g, m, k, a, 0.045f, 0.048f, 0.036f, 0.04f, 6, JEANS, false);
+        float toe[3] = {a[0], a[1] + 0.1f, a[2] - 0.005f};
+        float heel[3] = {a[0], a[1] - 0.03f, a[2] - 0.005f};
+        seg(g, m, heel, toe, 0.042f, 0.03f, 0.04f, 0.025f, 4, DARK, true);
     }
-    f = &o;
+    // pelvis, torso (wide shoulders, narrow waist), open jacket over a white tee
+    float p0[3] = {0, 0, 0.43f}, p1[3] = {0, 0, 0.51f}, p2[3] = {0, 0, 0.75f};
+    seg(g, m, p0, p1, 0.12f, 0.07f, 0.115f, 0.07f, 6, JEANS, true);
+    float b0[3] = {0, 0, 0.5f}, b1[3] = {0, 0, 0.53f};
+    seg(g, m, b0, b1, 0.118f, 0.072f, 0.118f, 0.072f, 6, DARK, false);
+    seg(g, m, p1, p2, 0.11f, 0.068f, 0.165f, 0.08f, 8, JACKET, true);
+    float s0[3] = {0, 0.066f, 0.53f}, s1[3] = {0, 0.078f, 0.73f};
+    seg(g, m, s0, s1, 0.032f, 0.004f, 0.045f, 0.004f, 4, 1.0f, false);
+    // arms with elbows
+    for(int side = -1; side <= 1; side += 2) {
+        float s = side < 0 ? -sw : sw;
+        float th = 0.45f * s;
+        float sh[3] = {side * 0.175f, 0, 0.73f};
+        limb_dir(th, d);
+        add3(k, sh, d, 0.2f);
+        seg(g, m, sh, k, 0.048f, 0.05f, 0.04f, 0.042f, 6, JACKET, true);
+        limb_dir(th + 0.35f, d);
+        add3(a, k, d, 0.19f);
+        seg(g, m, k, a, 0.04f, 0.042f, 0.032f, 0.034f, 6, JACKET, false);
+        add3(t, a, d, 0.06f);
+        seg(g, m, a, t, 0.03f, 0.028f, 0.025f, 0.022f, 4, SKIN, true);
+    }
+    // neck, jaw with stubble, head, hair
+    float n0[3] = {0, 0, 0.74f}, n1[3] = {0, 0, 0.79f};
+    seg(g, m, n0, n1, 0.038f, 0.04f, 0.036f, 0.04f, 6, SKIN, false);
+    float j0[3] = {0, 0.008f, 0.785f}, j1[3] = {0, 0.008f, 0.84f};
+    seg(g, m, j0, j1, 0.045f, 0.05f, 0.064f, 0.07f, 8, 0.75f, true);
+    float h0[3] = {0, 0.005f, 0.84f}, h1[3] = {0, 0, 0.93f};
+    seg(g, m, h0, h1, 0.064f, 0.07f, 0.07f, 0.074f, 8, SKIN, false);
+    float hr0[3] = {0, -0.008f, 0.905f}, hr1[3] = {0, -0.012f, 0.975f};
+    seg(g, m, hr0, hr1, 0.076f, 0.08f, 0.058f, 0.06f, 8, DARK, true);
+    float bh0[3] = {0, -0.05f, 0.83f}, bh1[3] = {0, -0.045f, 0.93f};
+    seg(g, m, bh0, bh1, 0.062f, 0.03f, 0.07f, 0.035f, 6, DARK, false);
+    // eyes and brows on the front of the face
+    for(int side = -1; side <= 1; side += 2) {
+        float e0[3] = {side * 0.026f, 0.07f, 0.875f}, e1[3] = {side * 0.026f, 0.072f, 0.89f};
+        seg(g, m, e0, e1, 0.011f, 0.004f, 0.011f, 0.004f, 4, 0.0f, true);
+        float w0[3] = {side * 0.026f, 0.071f, 0.898f}, w1[3] = {side * 0.026f, 0.072f, 0.905f};
+        seg(g, m, w0, w1, 0.017f, 0.004f, 0.017f, 0.004f, 4, 0.0f, true);
+    }
+}
+
+static void fill_poly(Game* g, const Face* f, bool to_mask, int* bb) {
     float minx = f->sx[0], maxx = minx, miny = f->sy[0], maxy = miny;
-    for(int i = 1; i < 4; i++) {
+    for(int i = 1; i < f->n; i++) {
         minx = fminf(minx, f->sx[i]);
         maxx = fmaxf(maxx, f->sx[i]);
         miny = fminf(miny, f->sy[i]);
@@ -1973,8 +2080,8 @@ static void fill_face(Game* g, const Face* f, int ox, int oy, int force) {
     if(x1 > SCR_W - 1) x1 = SCR_W - 1;
     if(y1 > SCR_H - 1) y1 = SCR_H - 1;
     float area = 0;
-    for(int i = 0; i < 4; i++) {
-        int j = (i + 1) & 3;
+    for(int i = 0; i < f->n; i++) {
+        int j = (i + 1) % f->n;
         area += f->sx[i] * f->sy[j] - f->sx[j] * f->sy[i];
     }
     if(fabsf(area) < 0.01f) return;
@@ -1985,86 +2092,36 @@ static void fill_face(Game* g, const Face* f, int ox, int oy, int force) {
             if(f->depth >= g->zbuf[x]) continue;
             float px = x + 0.5f;
             bool in = true;
-            for(int i = 0; i < 4 && in; i++) {
-                int j = (i + 1) & 3;
+            for(int i = 0; i < f->n && in; i++) {
+                int j = (i + 1) % f->n;
                 float e = (f->sx[j] - f->sx[i]) * (py - f->sy[i]) - (f->sy[j] - f->sy[i]) * (px - f->sx[i]);
-                if(e * sgn < 0) in = false;
+                if(e * sgn < -0.05f) in = false;
             }
             if(!in) continue;
-            if(force >= 0) {
-                fbp(g, x, y, force);
-                continue;
+            if(to_mask) {
+                g->mask[y * (SCR_W / 8) + (x >> 3)] |= (uint8_t)(1u << (x & 7));
+                if(x < bb[0]) bb[0] = x;
+                if(x > bb[1]) bb[1] = x;
+                if(y < bb[2]) bb[2] = y;
+                if(y > bb[3]) bb[3] = y;
+            } else {
+                float th = (BAYER[y & 3][x & 3] + 0.5f) / 16.0f;
+                fbp(g, x, y, f->light <= th);
             }
-            float th = (BAYER[y & 3][x & 3] + 0.5f) / 16.0f;
-            fbp(g, x, y, f->light <= th);
         }
     }
 }
 
-// draw Kai standing at world (wx,wy) facing ang; walk_ph drives the limbs
+static inline bool mask_at(Game* g, int x, int y) {
+    if(x < 0 || y < 0 || x >= SCR_W || y >= SCR_H) return false;
+    return g->mask[y * (SCR_W / 8) + (x >> 3)] & (1u << (x & 7));
+}
+
+// draw Kai standing at world (wx,wy) facing ang
 static void render_model(Game* g, const Cam* c, float wx, float wy, float wz, float ang, float walk) {
-    float fx = cosf(ang), fy = sinf(ang); // forward
-    float rx = -fy, ry = fx;              // right
-    // light from the upper front-left of the map, normalized
-    const float lx = -0.36f, ly = -0.48f, lz = 0.80f;
-    int nf = 0;
-    float legs = 0.55f * sinf(walk), arms = -0.45f * sinf(walk);
-    for(int p = 0; p < N_PARTS; p++) {
-        const Part* pt = &KAI_MODEL[p];
-        float sw = 0;
-        switch(pt->swing) {
-        case SW_LLEG: sw = legs; break;
-        case SW_RLEG: sw = -legs; break;
-        case SW_LARM: sw = -arms; break;
-        case SW_RARM: sw = arms; break;
-        default: break;
-        }
-        float cs = cosf(sw), sn = sinf(sw);
-        for(int f = 0; f < 6 && nf < MAX_FACES; f++) {
-            // normal: rotate around local X, then to world
-            float nyl = BOX_FACES[f][0][1] * cs - BOX_FACES[f][0][2] * sn;
-            float nzl = BOX_FACES[f][0][1] * sn + BOX_FACES[f][0][2] * cs;
-            float nxl = BOX_FACES[f][0][0];
-            float nwx = rx * nxl + fx * nyl, nwy = ry * nxl + fy * nyl, nwz = nzl;
-            Face* out = &g->faces[nf];
-            float ccx = 0, ccy = 0, ccz = 0;
-            bool ok = true;
-            for(int k = 0; k < 4; k++) {
-                float X = pt->cx + BOX_FACES[f][k + 1][0] * pt->hx;
-                float Y = pt->cy + BOX_FACES[f][k + 1][1] * pt->hy;
-                float Z = pt->cz + BOX_FACES[f][k + 1][2] * pt->hz;
-                float Yr = Y * cs - Z * sn, Zr = Y * sn + Z * cs;
-                X += pt->px;
-                Yr += pt->py;
-                Zr += pt->pz;
-                float wxp = wx + rx * X + fx * Yr, wyp = wy + ry * X + fy * Yr, wzp = wz + Zr;
-                ccx += wxp;
-                ccy += wyp;
-                ccz += wzp;
-                float vx = wxp - c->cx, vy = wyp - c->cy;
-                float depth = vx * c->dx + vy * c->dy;
-                if(depth < 0.15f) {
-                    ok = false;
-                    break;
-                }
-                float lat = vx * -c->dy + vy * c->dx;
-                out->sx[k] = 64 + FOCAL * lat / depth;
-                out->sy[k] = HORIZON - FOCAL * (wzp - c->camH) / depth;
-            }
-            if(!ok) continue;
-            ccx *= 0.25f;
-            ccy *= 0.25f;
-            ccz *= 0.25f;
-            float vx = ccx - c->cx, vy = ccy - c->cy, vz = ccz - c->camH;
-            if(nwx * vx + nwy * vy + nwz * vz >= 0) continue; // back face
-            out->depth = vx * c->dx + vy * c->dy;
-            float lam = nwx * lx + nwy * ly + nwz * lz;
-            if(lam < 0) lam = 0;
-            out->light = pt->tone * (0.55f + 0.45f * lam);
-            nf++;
-        }
-    }
-    // painter's order: far to near
+    MCtx m = {c, wx, wy, wz, cosf(ang), sinf(ang), -sinf(ang), cosf(ang), 0};
+    build_kai(g, &m, walk, walk != 0);
+    int nf = m.nf;
     for(int i = 1; i < nf; i++) {
         Face k = g->faces[i];
         int j = i - 1;
@@ -2074,23 +2131,26 @@ static void render_model(Game* g, const Cam* c, float wx, float wy, float wz, fl
         }
         g->faces[j + 1] = k;
     }
-    // white halo, then a black silhouette ring, then the shaded body
-    static const int8_t RING2[8][2] = {{-2, 0}, {2, 0}, {0, -2}, {0, 2}, {-1, -1}, {1, -1}, {-1, 1}, {1, 1}};
-    static const int8_t RING1[4][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
-    for(int i = 0; i < nf; i++)
-        for(int k = 0; k < 8; k++) fill_face(g, &g->faces[i], RING2[k][0], RING2[k][1], 0);
-    for(int i = 0; i < nf; i++)
-        for(int k = 0; k < 4; k++) fill_face(g, &g->faces[i], RING1[k][0], RING1[k][1], 1);
-    for(int i = 0; i < nf; i++) {
-        Face* f = &g->faces[i];
-        fill_face(g, f, 0, 0, -1);
-        // crisp edges only on the light parts (face, hands, tee)
-        if(f->light > 0.6f)
-            for(int k = 0; k < 4; k++) {
-                int j = (k + 1) & 3;
-                fb_line(g, f->sx[k], f->sy[k], f->sx[j], f->sy[j], f->depth - 0.01f);
+    // silhouette mask -> white halo + black outline, then shaded body
+    memset(g->mask, 0, sizeof(g->mask));
+    int bb[4] = {SCR_W, -1, SCR_H, -1};
+    for(int i = 0; i < nf; i++) fill_poly(g, &g->faces[i], true, bb);
+    if(bb[1] < 0) return;
+    for(int y = bb[2] - 2; y <= bb[3] + 2; y++)
+        for(int x = bb[0] - 2; x <= bb[1] + 2; x++) {
+            if(mask_at(g, x, y)) continue;
+            bool n1 = mask_at(g, x - 1, y) || mask_at(g, x + 1, y) || mask_at(g, x, y - 1) ||
+                      mask_at(g, x, y + 1);
+            if(n1) {
+                fbp(g, x, y, true);
+                continue;
             }
-    }
+            bool n2 = mask_at(g, x - 2, y) || mask_at(g, x + 2, y) || mask_at(g, x, y - 2) ||
+                      mask_at(g, x, y + 2) || mask_at(g, x - 1, y - 1) || mask_at(g, x + 1, y - 1) ||
+                      mask_at(g, x - 1, y + 1) || mask_at(g, x + 1, y + 1);
+            if(n2) fbp(g, x, y, false);
+        }
+    for(int i = 0; i < nf; i++) fill_poly(g, &g->faces[i], false, NULL);
 }
 
 static void render_play(Game* g) {
@@ -2149,7 +2209,7 @@ static void render_cut(Game* g) {
 static void render_title(Game* g) {
     Cam c;
     // orbit around Kai so the 3D model shows from every side
-    make_cam(g, &c, g->px / TILE, g->py / TILE, g->pa, 2.0f, 0.8f);
+    make_cam(g, &c, g->px / TILE, g->py / TILE, g->pa, 2.6f, 0.9f);
     render_scene(g, &c, false);
     render_model(g, &c, g->px / TILE, g->py / TILE, 0, 0.3f, 0);
 }
