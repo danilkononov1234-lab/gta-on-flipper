@@ -64,6 +64,10 @@ static const int8_t RAMPS[][2] = {
 #define MAX_GATORS 5
 
 enum { W_FIST, W_PISTOL, W_SHOTGUN, W_SMG, W_COUNT };
+
+#define HOR_DEFAULT 27
+#define AIM_Y       32 // crosshair row in first-person aim
+static int g_hor = HOR_DEFAULT;
 static const char* const WEAPON_NAME[W_COUNT] = {"FISTS", "PISTOL", "SHOTGUN", "SMG"};
 
 // ---------------------------------------------------------------- story
@@ -283,6 +287,8 @@ typedef struct {
     // weapons
     uint8_t weapon, wheel_sel;
     bool wheel_open;
+    bool aiming; // first-person aim mode
+    uint8_t hitmark_t;
     uint8_t fire_cd, muzzle_t, punch_t;
     float tr_x0, tr_y0, tr_x1, tr_y1;
     uint8_t tr_t;
@@ -1024,6 +1030,22 @@ static void player_move(Game* g) {
     bool wheel = g->wheel_open;
     bool kl = g->held[InputKeyLeft] && !wheel, kr = g->held[InputKeyRight] && !wheel;
     bool ku = g->held[InputKeyUp] && !wheel, kd = g->held[InputKeyDown] && !wheel;
+    if(!g->in_car && g->aiming) {
+        if(kl) g->pa -= 0.035f;
+        if(kr) g->pa += 0.035f;
+        // look up / down by shearing the view; faster the longer it is held
+        int step = g->walk_t > 10 ? 2 : 1;
+        if(ku || kd)
+            g->walk_t++;
+        else
+            g->walk_t = 0;
+        if(ku && g_hor < 60) g_hor += step;
+        if(kd && g_hor > -30) g_hor -= step;
+        g->walking = false;
+        g->pa = wrapf(g->pa);
+        g->cam_a = g->pa;
+        return;
+    }
     if(!g->in_car) {
         foot_move(g, kl, kr, ku, kd);
         g->pa = wrapf(g->pa);
@@ -1425,6 +1447,21 @@ static void kill_gator(Game* g, Gator* a) {
     toast(g, "Gator down! +$40");
 }
 
+static void aim_exit(Game* g) {
+    g->aiming = false;
+    g_hor = HOR_DEFAULT;
+    g->cam_a = g->pa;
+}
+
+// does the shot pass a target of height h at distance `along`, lateral offset `lat`?
+static bool shot_hits(Game* g, float along, float lat, float h, float cone) {
+    if(!g->aiming) return lat < 0.45f + cone * along;
+    if(lat > 0.25f + cone * 0.5f * along) return false;
+    // height of the crosshair ray at that distance (eye at 0.88)
+    float z = 0.88f + (g_hor - AIM_Y) * along / 97.0f;
+    return z > -0.15f && z < h + 0.15f;
+}
+
 static void attack(Game* g) {
     if(g->fire_cd || g->in_car) return;
     float ux = g->px / TILE, uy = g->py / TILE;
@@ -1463,7 +1500,7 @@ static void attack(Game* g) {
         if(!a->alive) continue;
         float rx = a->x - ux, ry = a->y - uy;
         float along = rx * fx + ry * fy, lat = fabsf(rx * -fy + ry * fx);
-        if(along > 0.2f && along < best && lat < 0.45f + CONE[w] * along) {
+        if(along > 0.2f && along < best && shot_hits(g, along, lat, 0.15f, CONE[w])) {
             best = along;
             hit_g = a;
             hit_n = NULL;
@@ -1474,7 +1511,8 @@ static void attack(Game* g) {
         if(n->kind == K_NONE || n->kind == K_WRECK) continue;
         float rx = n->x / (float)TILE - ux, ry = n->y / (float)TILE - uy;
         float along = rx * fx + ry * fy, lat = fabsf(rx * -fy + ry * fx);
-        if(along > 0.2f && along < best && lat < 0.55f + CONE[w] * along) {
+        float h = n->kind == K_COP ? 0.7f : (n->veh == V_BIKE ? 0.9f : 0.62f);
+        if(along > 0.2f && along < best && shot_hits(g, along, lat + (g->aiming ? 0 : -0.1f), h, CONE[w])) {
             best = along;
             hit_n = n;
             hit_g = NULL;
@@ -1486,6 +1524,7 @@ static void attack(Game* g) {
     g->tr_y1 = uy + fy * best;
     g->tr_t = 3;
     notification_message(g->notif, &sequence_single_vibro);
+    if(hit_g || hit_n) g->hitmark_t = 6;
     if(hit_g) {
         hit_g->hp -= DMG[w];
         if(hit_g->hp <= 0) kill_gator(g, hit_g);
@@ -1536,6 +1575,8 @@ static void respawn_player(Game* g) {
     g->pitch = 0;
     g->swimming = g->diving = false;
     g->wheel_open = false;
+    g->aiming = false;
+    g_hor = HOR_DEFAULT;
     for(int i = 0; i < MAX_NPC; i++)
         if(g->npc[i].kind == K_COP) g->npc[i].kind = K_NONE;
 }
@@ -1582,6 +1623,8 @@ static void game_tick(Game* g) {
     if(g->muzzle_t) g->muzzle_t--;
     if(g->punch_t) g->punch_t--;
     if(g->tr_t) g->tr_t--;
+    if(g->hitmark_t) g->hitmark_t--;
+    if(g->aiming && (g->in_car || g->swimming || g->pz > 0 || g->weapon == W_FIST)) aim_exit(g);
     if(g->splash_t) g->splash_t--;
     if(g->tick % 15 == 0) region_check(g);
 
@@ -1656,7 +1699,7 @@ static void draw_star(Canvas* c, int x, int y, bool on) {
 
 #define FOV_K   0.66f
 #define FOCAL   97.0f // (SCR_W/2) / FOV_K
-#define HORIZON 27
+#define HORIZON g_hor
 #define VIEW_D  22.0f
 #define ROCK_D  44.0f
 #define SUN_A   (-1.25f)
@@ -1787,7 +1830,7 @@ static void render_sky(Game* g, float a) {
     // retro striped sun
     float diff = wrapf(SUN_A - a);
     if(fabsf(diff) < 0.9f) {
-        int sx = 64 + (int)(FOCAL * tanf(diff)), sy = 11, r = 8;
+        int sx = 64 + (int)(FOCAL * tanf(diff)), sy = 11 + (HORIZON - HOR_DEFAULT), r = 8;
         for(int yy = -r; yy <= r; yy++)
             for(int xx = -r; xx <= r; xx++) {
                 int d2 = xx * xx + yy * yy;
@@ -2826,7 +2869,72 @@ static void render_gators(Game* g, const Cam* c) {
     for(int i = n > 3 ? n - 3 : 0; i < n; i++) render_gator(g, c, &g->gators[idx[i]]);
 }
 
+
+// first person: eyes of Kai, gun in the lower right, crosshair in the middle
+static void render_aim(Game* g) {
+    Cam c;
+    c.dx = cosf(g->pa);
+    c.dy = sinf(g->pa);
+    c.plx = -c.dy * FOV_K;
+    c.ply = c.dx * FOV_K;
+    c.cx = g->px / TILE + c.dx * 0.05f;
+    c.cy = g->py / TILE + c.dy * 0.05f;
+    c.camH = 0.88f;
+    render_scene(g, &c, false);
+    render_gators(g, &c);
+    if(g->mission == MS_NONE && g->chapter < N_CHAPTERS) {
+        float sx = CHAPTERS[g->chapter].mx + 0.5f, sy = CHAPTERS[g->chapter].my + 0.5f, lx, ly;
+        lena_spot(g, sx, sy, &lx, &ly);
+        float d = (lx - c.cx) * c.dx + (ly - c.cy) * c.dy;
+        if(d > 0.4f && d < 14)
+            render_person(g, &c, lx, ly, 0, atan2f(c.cy - ly, c.cx - lx), &POSE_IDLE, 0, &LOOK_LENA);
+    }
+    // viewmodel: idle sway, kick on fire
+    const Bmp* vm = g->weapon == W_PISTOL ? &VM_PISTOL : (g->weapon == W_SHOTGUN ? &VM_SHOTGUN : &VM_SMG);
+    int kick = g->muzzle_t ? (g->weapon == W_SHOTGUN ? 5 : 3) : 0;
+    int swx = (int)lroundf(1.5f * sinf(g->tick * 0.07f));
+    int swy = (int)lroundf(1.0f * sinf(g->tick * 0.11f));
+    // drawn at 2x so the gun owns the lower-right corner
+    int right = SCR_W + 4 + kick + swx;
+    int bottom = SCR_H + 4 + kick + swy;
+    {
+        // white rim first so the gun separates from the street behind it
+        int x0 = right - vm->w * 2, y0 = bottom - vm->h * 2;
+        for(int v = 0; v < vm->h; v++)
+            for(int u = 0; u < vm->w; u++) {
+                if(vm->rows[v][u] == ' ') continue;
+                for(int yy = -1; yy <= 2; yy++)
+                    for(int xx = -1; xx <= 2; xx++) fbp(g, x0 + u * 2 + xx, y0 + v * 2 + yy, false);
+            }
+    }
+    blit_fixed(g, vm, right - vm->w, bottom, 2, 0, false);
+    int tipx = right - vm->w * 2 + 3, tipy = bottom - vm->h * 2 + 3;
+    // tracer from the muzzle into the crosshair, muzzle flash
+    if(g->tr_t) {
+        for(int i = 2; i < 24; i++) {
+            if((i + g->tr_t) % 3 == 0) continue;
+            float t = i / 24.0f;
+            fbp(g, (int)(tipx + (64 - tipx) * t), (int)(tipy + (AIM_Y - tipy) * t), true);
+        }
+    }
+    if(g->muzzle_t) {
+        for(int r = -4; r <= 4; r++) {
+            fbp(g, tipx + r, tipy, false);
+            fbp(g, tipx, tipy + r, false);
+            if(r & 1) {
+                fbp(g, tipx + r, tipy + r, true);
+                fbp(g, tipx + r, tipy - r, true);
+            }
+        }
+    }
+    render_radar(g, &c);
+}
+
 static void render_play(Game* g) {
+    if(g->aiming) {
+        render_aim(g);
+        return;
+    }
     Cam c;
     bool air = g->pz > 0 && g->in_car;
     float ang = air ? g->va : (g->in_car ? g->pa : g->cam_a);
@@ -3111,6 +3219,30 @@ static void draw_hud(Canvas* cv, Game* g) {
         canvas_set_color(cv, ColorBlack);
         canvas_draw_str(cv, 1, 8, b);
     }
+    if(g->aiming) {
+        // crosshair with a white rim so it reads on any background
+        int cx = 64, cy = AIM_Y;
+        int gap = g->weapon == W_SHOTGUN ? 4 : 2, len = 4 + (g->muzzle_t ? 2 : 0);
+        canvas_set_color(cv, ColorWhite);
+        box(cv, cx - gap - len - 1, cy - 1, len + 2, 3);
+        box(cv, cx + gap, cy - 1, len + 2, 3);
+        box(cv, cx - 1, cy - gap - len - 1, 3, len + 2);
+        box(cv, cx - 1, cy + gap, 3, len + 2);
+        canvas_set_color(cv, ColorBlack);
+        hline(cv, cx - gap - len, cx - gap, cy);
+        hline(cv, cx + gap, cx + gap + len, cy);
+        box(cv, cx, cy - gap - len, 1, len + 1);
+        box(cv, cx, cy + gap, 1, len + 1);
+        dot(cv, cx, cy);
+        if(g->weapon == W_SHOTGUN) canvas_draw_circle(cv, cx, cy, 9);
+        if(g->hitmark_t)
+            for(int i = 3; i <= 6; i++) {
+                dot(cv, cx - i, cy - i);
+                dot(cv, cx + i, cy - i);
+                dot(cv, cx - i, cy + i);
+                dot(cv, cx + i, cy + i);
+            }
+    }
     if(g->weapon != W_FIST && !g->in_car) {
         const Bmp* ic = g->weapon == W_PISTOL ? &I_PISTOL : (g->weapon == W_SHOTGUN ? &I_SHOTGUN : &I_SMG);
         int y0 = g->mission != MS_NONE ? 11 : 1;
@@ -3254,7 +3386,7 @@ static void draw_pause(Canvas* c) {
     canvas_set_font(c, FontSecondary);
     canvas_draw_str(c, 9, 26, "OK: car / shoot / punch");
     canvas_draw_str(c, 9, 34, "Back: jump  hold: guns");
-    canvas_draw_str(c, 9, 42, "hold OK: map>Back:menu");
+    canvas_draw_str(c, 9, 42, "hold OK: aim/map");
     canvas_draw_str(c, 9, 50, "Air: L/R spin, U/D flip");
     canvas_draw_str(c, 9, 59, "OK = play   Back = quit");
 }
@@ -3333,7 +3465,14 @@ static void handle_key(Game* g, InputEvent* in) {
         if(in->type == InputTypeRelease) g->held[in->key] = false;
     }
     if(in->type == InputTypeLong && in->key == InputKeyOk && g->state == ST_PLAY) {
-        g->state = ST_MAP;
+        bool can_aim = !g->in_car && !g->swimming && g->pz == 0 && g->weapon != W_FIST;
+        if(can_aim && !g->aiming) {
+            g->aiming = true; // first person
+            g->held[InputKeyOk] = false;
+        } else {
+            if(g->aiming) aim_exit(g);
+            g->state = ST_MAP;
+        }
         return;
     }
     // hold Back: weapon wheel; arrows pick, release Back to equip
@@ -3373,9 +3512,11 @@ static void handle_key(Game* g, InputEvent* in) {
         break;
     case ST_PLAY:
         if(in->key == InputKeyOk) {
-            if(!try_enter_exit(g)) attack(g);
+            if(g->aiming || !try_enter_exit(g)) attack(g);
         } else if(in->key == InputKeyBack) {
-            if(g->in_car || g->swimming)
+            if(g->aiming)
+                aim_exit(g);
+            else if(g->in_car || g->swimming)
                 g->state = ST_PAUSE;
             else
                 foot_jump(g);
