@@ -1,0 +1,31 @@
+name: Street Chaos 3D FAP
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'street_chaos/**'
+      - '.github/workflows/street-chaos.yml'
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: official
+            sdk: ufbt update --channel release
+          - name: momentum
+            sdk: ufbt update --index-url https://up.momentum-fw.dev/firmware/directory.json --channel release
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install ufbt
+      - run: ${{ matrix.sdk }}
+      - run: cd street_chaos && ufbt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: street-chaos-${{ matrix.name }}
+          path: street_chaos/dist/*.fap
+          if-no-files-found: error
