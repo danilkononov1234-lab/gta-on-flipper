@@ -1,31 +1,68 @@
-name: Hotline Miami Momentum 012
+name: Noomi Gym - CMF Watch
 on:
-  workflow_dispatch:
   push:
-    paths:
-      - 'hotline_miami/**'
-      - '.github/workflows/hotline-build.yml'
+    branches: [noomi-cmf-v3]
+  workflow_dispatch:
+permissions:
+  contents: read
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Get Momentum firmware
-        run: git clone --recursive --depth 1 --branch mntm-012 https://github.com/Next-Flip/Momentum-Firmware.git firmware
-      - name: Build FAP
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install toolchain
         run: |
-          cp -r hotline_miami firmware/applications_user/
-          cd firmware
-          ./fbt fap_hotline_miami
-      - name: Collect FAP
+          python -m pip install uv
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add thumbv7em-none-eabi
+          rustup component add llvm-tools
+          echo "$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin" >> "$GITHUB_PATH"
+      - name: Test ragdoll physics
         run: |
-          mkdir -p artifacts
-          find firmware -type f -name hotline_miami.fap -print
-          fap="$(find firmware -type f -name hotline_miami.fap -print -quit)"
-          test -n "$fap"
-          cp "$fap" artifacts/hotline_miami.fap
+          rustc --edition=2021 --test -O noomi-watch/src/engine.rs -o /tmp/noomi-test
+          /tmp/noomi-test
+      - name: Prepare FMC SDK
+        run: |
+          git clone https://github.com/fmctools/cmf-watch-sdk.git sdk-build
+          git -C sdk-build checkout b1128d651c0b881652e9b9a7ad69b133ee443b10
+          mkdir -p sdk-build/sdk/examples/noomi-gym/src
+          cp noomi-watch/src/*.rs sdk-build/sdk/examples/noomi-gym/src/
+          sed 's/vibration-lab/noomi-gym/g' sdk-build/sdk/examples/vibration-lab/Cargo.toml > sdk-build/sdk/examples/noomi-gym/Cargo.toml
+          sed -i 's/members = \[/members = ["examples\/noomi-gym", /' sdk-build/sdk/Cargo.toml
+      - name: Build and pack watch application
+        working-directory: sdk-build
+        run: |
+          mkdir -p target
+          python - <<'PY'
+          import struct,zlib,math
+          def dist(x,y,a,b,c,d):
+              u=max(0,min(1,((x-a)*(c-a)+(y-b)*(d-b))/max(1,(c-a)**2+(d-b)**2)))
+              return (x-a-u*(c-a))**2+(y-b-u*(d-b))**2
+          def pixel(x,y):
+              if (x-48)**2+(y-48)**2>46**2:return (0,0,0,0)
+              col=(40,102,160,255)
+              if 15<x<81 and 17<y<22:col=(225,236,240,255)
+              if (x-49)**2+(y-37)**2<8**2:col=(255,200,139,255)
+              for a,b,c,d,r,color in [(39,47,49,44,4,(255,200,139,255)),(39,47,31,20,3,(255,200,139,255)),(49,44,60,60,6,(250,162,46,255)),(60,60,45,74,4,(41,43,59,255)),(60,60,76,72,4,(41,43,59,255))]:
+                  if dist(x,y,a,b,c,d)<=r*r:col=color
+              return col
+          def ch(t,b):return struct.pack('>I',len(b))+t+b+struct.pack('>I',zlib.crc32(t+b)&0xffffffff)
+          raw=b''.join(b'\x00'+b''.join(bytes(pixel(x,y)) for x in range(96)) for y in range(96))
+          open('target/icon.png','wb').write(b'\x89PNG\r\n\x1a\n'+ch(b'IHDR',struct.pack('>IIBBBBB',96,96,8,6,0,0,0))+ch(b'IDAT',zlib.compress(raw))+ch(b'IEND',b''))
+          PY
+          uv run --locked python -m wp2apps.icon target/icon.png target/noomi-gym.wp2icon
+          export WP2_ICON="$PWD/target/noomi-gym.wp2icon"
+          (cd sdk && cargo build --release -p noomi-gym)
+          llvm-objcopy -O binary --set-section-flags .data=alloc,load,contents sdk/target/thumbv7em-none-eabi/release/noomi-gym target/noomi-gym.bin
+          uv run --locked wp2apps pack target/noomi-gym.bin --elf sdk/target/thumbv7em-none-eabi/release/noomi-gym --name noomi-gym --version 3 --output target/noomi-gym.wp2app
+          uv run --locked wp2apps info target/noomi-gym.wp2app
+          test -s target/noomi-gym.wp2app
       - uses: actions/upload-artifact@v4
         with:
-          name: hotline-miami-momentum-012
-          path: artifacts/hotline_miami.fap
+          name: Noomi-Gym-CMF-v3
+          path: sdk-build/target/noomi-gym.wp2app
           if-no-files-found: error
